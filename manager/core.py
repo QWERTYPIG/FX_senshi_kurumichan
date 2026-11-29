@@ -48,6 +48,19 @@ def unpack(archive, destination):
                 raise ValueError(f'Unsafe archive path: {item.filename}')
             digest.update(item.filename.encode())
             digest.update(z.read(item))
+        if not any(item.filename.startswith('data/market/') and item.filename.endswith('.csv')
+                   for item in members):
+            raise ValueError('Archive has no data/market CSV files')
+        # Confirm the existing tree matches the official snapshot before replacing it.
+        if destination.is_dir() and not destination.is_symlink():
+            paths = sorted(p for p in destination.rglob('*') if p.is_file() or p.is_symlink())
+            if not any(p.is_symlink() for p in paths):
+                existing = hashlib.sha256()
+                for path in paths:
+                    existing.update(('data/' + path.relative_to(destination).as_posix()).encode())
+                    existing.update(path.read_bytes())
+                if existing.hexdigest() == digest.hexdigest():
+                    return digest.hexdigest()
         # Build a fresh tree, so files removed upstream do not linger.
         staging = destination.parent / 'extracting'
         if staging.exists():
@@ -221,7 +234,27 @@ class Manager:
                              officialScore=official.get('score'), scoreCheckedAt=now())
                 entry.pop('error', None)
 
-    def refresh(self):
+    def startup_refresh(self):
+        with self.lock:
+            self.state['startupSync'] = {'status': 'checking', 'startedAt': now()}
+            self.save()
+        self.event('啟動檢查：正在確認比賽與美股資料的最新可用版本')
+        try:
+            self.refresh(startup=True)
+        except Exception as exc:
+            with self.lock:
+                self.state['startupSync'].update(status='error', error=str(exc), checkedAt=now())
+                self.save()
+            self._next_startup_retry = time.monotonic() + 600
+            self.event(f'啟動資料檢查未完成：{exc}，稍後自動重試')
+            raise
+        with self.lock:
+            self.state['startupSync'].update(status='ready', checkedAt=now(),
+                                             dataHash=self.state['dataHash'])
+            self.save()
+        self.event('啟動檢查完成：資料已同步至來源目前可提供的版本')
+
+    def refresh(self, startup=False):
         from downloads import download_data
         try:
             self.fetch_state()
@@ -230,7 +263,10 @@ class Manager:
         archive = self.store / 'data.zip'
         download_data(archive)
         digest = unpack(archive, self.root / 'data')
-        self.sync_us_prices()
+        us_result = self.sync_us_prices(initialize=startup, max_requests=None if startup else 25)
+        if startup and us_result['pending']:
+            errors = '; '.join(us_result.get('errors', {}).values())
+            raise RuntimeError('美股資料尚未更新完整' + (f'：{errors}' if errors else '，已保存續傳進度'))
         changed = self.update_data_version(digest)
         with self.lock:
             self.state['lastCheck'] = now()
@@ -241,13 +277,13 @@ class Manager:
         self.predict_models(changed)
         self.event('資料已更新' if changed else '資料內容未變更')
 
-    def sync_us_prices(self):
+    def sync_us_prices(self, initialize=False, max_requests=25):
         from finmind_us import sync_data
         directory = self.root / 'us_data'
-        if not (directory / 'config.json').exists():
+        if not initialize and not (directory / 'config.json').exists():
             return
         try:
-            result = sync_data(directory, max_requests=25)
+            result = sync_data(directory, max_requests=max_requests)
             with self.lock:
                 self.state['usDataStatus'] = {**result, 'checkedAt': now()}
                 if not result['pending']:
@@ -258,11 +294,13 @@ class Manager:
             self.event('美股資料分批更新中，稍後續傳' if result['pending'] else '美股資料同步完成')
             for symbol, error in result['errors'].items():
                 self.event(f'美股 {symbol} 更新失敗：{error}')
+            return result
         except Exception as exc:
             with self.lock:
                 self.state['usDataStatus'] = {'error': str(exc), 'pending': True, 'checkedAt': now()}
                 self.save()
             self.event(f'美股資料更新失敗：{exc}')
+            return {'pending': True, 'errors': {'FinMind': str(exc)}}
 
     def update_data_version(self, competition_hash=None):
         from finmind_us import data_hash
@@ -301,7 +339,7 @@ class Manager:
             new_session = phase.get('isOpen') and latest.get('dates') != [phase.get('tradingDate')]
             if changed or new_session or status.get('dataHash') != digest or status.get('error'):
                 try:
-                    self.run_model(name)
+                    self.run_model(name, train=True)
                 except Exception as exc:
                     self.event(f'{name} 執行失敗：{exc}')
 
@@ -409,7 +447,8 @@ class Manager:
 
     def queue_submission_prediction(self, model):
         with self.lock:
-            if 'refresh:' in self.pending or 'us-update:' in self.pending or f'train:{model}' in self.pending:
+            if ('startup:' in self.pending or 'refresh:' in self.pending
+                    or 'us-update:' in self.pending or f'train:{model}' in self.pending):
                 return '資料同步或訓練正在處理，稍後再檢查預測'
             if self.enqueue('predict', model):
                 return '已排入重新預測，完成後由排程重試'
@@ -419,6 +458,11 @@ class Manager:
                          repair_prediction=False, reserve_final=False):
         from auth import RequestNotAccepted
         from submit import parse_csv, submit
+        with self.lock:
+            startup = self.state.get('startupSync', {})
+            if startup.get('status') in {'checking', 'error'}:
+                raise ValueError('啟動資料檢查尚未完成，請查看執行動態' +
+                                 (f'：{startup["error"]}' if startup.get('error') else ''))
         # Recheck the active session and quota immediately before a real upload.
         self.fetch_state()
         with self.lock:
@@ -617,8 +661,13 @@ class Manager:
                 else:
                     self.busy = key
             try:
-                if action == 'refresh':
-                    self.refresh()
+                if action == 'startup':
+                    self.startup_refresh()
+                elif action == 'refresh':
+                    if self.state.get('startupSync', {}).get('status') in {'checking', 'error'}:
+                        self.startup_refresh()
+                    else:
+                        self.refresh()
                 elif action == 'us-update':
                     self.refresh_us()
                 elif action == 'state':
@@ -642,9 +691,16 @@ class Manager:
                 tasks.task_done()
 
     def scheduler(self):
-        self.enqueue('refresh')
         next_state = time.monotonic() + self.state_interval
         while not self.stop.wait(15):
+            if self.state.get('startupSync', {}).get('status') in {'checking', 'error'}:
+                if time.monotonic() >= getattr(self, '_next_startup_retry', 0):
+                    try:
+                        if self.enqueue('startup'):
+                            self._next_startup_retry = time.monotonic() + 600
+                    except queue.Full:
+                        self.event('啟動資料檢查佇列已滿，稍後重試')
+                continue
             current = datetime.now(TAIPEI)
             us_slot = current.replace(hour=8, minute=10, second=0, microsecond=0)
             if ((self.root / 'us_data' / 'config.json').exists()
@@ -678,6 +734,11 @@ class Manager:
                 next_state = time.monotonic() + self.state_interval
 
     def start(self):
+        with self.lock:
+            self.state['startupSync'] = {'status': 'checking', 'startedAt': now()}
+            self.save()
+        self.enqueue('startup')
+        self._next_startup_retry = time.monotonic() + 600
         for target in (self.worker, self.scheduler):
             threading.Thread(target=target, daemon=True).start()
         threading.Thread(target=self.worker, args=(self.submit_tasks,), daemon=True).start()

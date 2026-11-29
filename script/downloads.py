@@ -10,7 +10,7 @@ urllib3.disable_warnings(
 )
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
-BASE_URL = "https://140.112.31.182:8444"
+BASE_URL = "https://fin-pred-daily.jiangxuehaokeai.chatgpt.site"
 OUTPUT = Path("data.zip")
 
 def download_data(output=None):

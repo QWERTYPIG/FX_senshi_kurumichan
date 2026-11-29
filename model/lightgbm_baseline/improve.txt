@@ -1,0 +1,429 @@
+# LightGBM 股票預測模型改良實驗計畫
+
+## 1. 專案背景
+
+目前使用 LightGBM Regression 預測台股每日 Intraday Return：
+
+\[
+r_{i,t}=\frac{C_{i,t}-O_{i,t}}{O_{i,t}}
+\]
+
+最後根據預測報酬率轉換成二元分類：
+
+\[
+\hat y_{i,t}=\mathbf 1[\hat r_{i,t}>0]
+\]
+
+官方 Score：
+
+\[
+Score=\frac{1}{N}\sum_{i,t}(2\hat y_{i,t}-1)r_{i,t}
+\]
+
+目前架構：
+
+- `features.py`：台股 Price Action、Technical Features
+- `us_features.py`：SPY、QQQ、SMH、TSM、NVDA 等美股特徵
+- `train.py`：LightGBM Regression、Walk-forward Cross-validation、Early Stopping
+- `validation.py`：時間序列切分
+- `predict.py`：載入模型、輸出 0/1、產生 Diagnostics
+- `diagnostics.py`：預測分布分析
+- `best_params.json`：Hyperparameter Search 結果
+
+訓練使用 100 檔股票，Validation、Test 及正式預測針對指定的 50 檔股票。
+
+### 目前觀察到的問題
+
+2026/11/26 的預測結果：
+
+| 指標 | 結果 |
+|---|---:|
+| 預測 0 的股票 | 50 / 50 |
+| 最小預測報酬 | −0.1813% |
+| 最大預測報酬 | −0.0312% |
+| 平均預測報酬 | −0.0871% |
+| 不同的預測數值 | 22 |
+| 模型樹數量 | 17 |
+
+目前使用的調參結果：
+
+```python
+num_leaves = 31
+max_depth = 6
+min_child_samples = 200
+reg_lambda = 10
+learning_rate = 0.03
+```
+
+需要確認全 0 是以下哪種原因：
+
+1. Regression 存在系統性的負向預測偏差。
+2. Early Stopping 使模型樹數過少，造成 Underfitting。
+3. 長期歷史資料與近期市場存在 Distribution Shift。
+4. Regression Loss 和官方 Score 的目標不完全一致。
+5. US Features 使模型過度依賴共同市場訊號。
+
+**不要預設全 0 一定是錯誤，也不要強制每日預測固定比例的 1。**
+
+---
+
+## 2. 共通實驗原則
+
+為了確保結果可比較，所有實驗必須：
+
+- 使用相同的 50 檔目標股票。
+- 保留時間順序，避免任何 Future Data Leakage。
+- 使用相同的 Walk-forward CV 驗證日期。
+- 保留最後的 Independent Test，不參與實驗選擇。
+- 除了實驗刻意改動的變因，其餘設定保持一致。
+- 將每次實驗的模型、設定、Predictions、Metrics 分開儲存。
+- 記錄所有隨機種子與依賴套件版本。
+- 確保訓練與推論使用相同的 Feature Engineering 及時間對齊邏輯。
+
+預設 CV 設定：
+
+```text
+cv_folds = 5
+valid_days = 20
+early_stop_days = 20
+test_days = 20
+```
+
+使用日期相同的 CV Folds 比較不同實驗。不要直接比較不同日期範圍下的 5-fold 和 10-fold 平均分數。
+
+主要比較指標：
+
+| Metric | 用途 |
+|---|---|
+| Official Score | 主要模型選擇指標 |
+| Accuracy | 方向正確率，輔助評估 |
+| MSE / MAE | Regression 預測誤差 |
+| Up Ratio | 預測 1 的比例 |
+| Predicted Return Mean | 預測報酬平均值 |
+| Predicted Return Std | 預測是否過度集中 |
+| Fold Score Std | 不同時期的穩定程度 |
+| All-up / All-down Score | 簡單策略 Baseline |
+
+除了整體統計，還要提供 Per-fold 與 Per-day 結果。
+
+---
+
+## 3. Experiment 0：Baseline Diagnostics
+
+**目的：先判斷模型是否真的有系統性地預測偏負。**
+
+使用現有模型、`validation_predictions.csv`、`test_predictions.csv` 和 `metrics.json`，不重新訓練。
+
+分析項目：
+
+1. 各 Fold 的 `best_iteration`。
+2. 各 Fold 的預測報酬平均值、標準差。
+3. 每天預測為 1 的比例。
+4. 每天實際上漲股票比例。
+5. 預測平均報酬與實際平均報酬的差距。
+6. 每天是否出現全部預測 0 或全部預測 1。
+7. `predicted_return` 與 `actual_return` 的相關性。
+8. 模型是否能有效區分不同股票，而不是只預測接近市場平均報酬的數值。
+
+需要輸出：
+
+- Daily Up Ratio 時間序列。
+- Predicted Return 分布圖。
+- Predicted Return vs. Actual Return 散點圖。
+- 各 Fold 的診斷統計。
+- 各期間與各檔股票的模型表現摘要。
+
+重點判斷：
+
+- 如果預測標準差非常小，可能是 Underfitting。
+- 如果預測有明顯差異，但整體偏負，可能需要 Calibration。
+- 如果只有特定市場期間全 0，可能與 Market Regime 有關。
+- 如果實際報酬平均值也偏負，全 0 可能是合理決策。
+
+---
+
+## 4. Experiment 1：Prediction Threshold Calibration
+
+**優先度：最高**
+
+**目的：測試模型是否具有有效排序能力，但存在整體預測偏差。**
+
+保持訓練模型不變，僅修改決策規則：
+
+\[
+\hat y=\mathbf1[\hat r>\tau]
+\]
+
+測試下列 Threshold：
+
+```python
+thresholds = [
+    -0.002,
+    -0.001,
+    -0.0005,
+    -0.00025,
+    0,
+    0.00025,
+    0.0005,
+]
+```
+
+對每個 Threshold 計算：
+
+- Official Score
+- Accuracy
+- Up Ratio
+- Per-fold Score
+- Per-day Score
+- 相較原始 Threshold 0 的改善幅度
+
+繪製：
+
+- Threshold vs. Official Score
+- Threshold vs. Up Ratio
+
+注意：
+
+- 可以先使用已有的 OOF Predictions 做探索。
+- 但在同一組 OOF Predictions 上挑出最佳 Threshold，再報告該組 CV Score，會產生選擇偏差。
+- 正式實驗應採用時間順序的 Calibration：只使用某段評估日期以前的 OOF Predictions 選 Threshold，然後在後續日期評估。
+- Independent Test 不得參與 Threshold 選擇。
+- 若最佳 Threshold 不穩定，或不同 Fold 需要完全不同門檻，應避免採用過度精細的 Calibration。
+
+**判斷條件：** 如果小幅負 Threshold 能在多個未參與調整的驗證期間穩定改善 Score，代表目前的預測可能存在可校正的偏差。
+
+---
+
+## 5. Experiment 2：Early Stopping 與模型複雜度
+
+**優先度：高**
+
+**目的：檢查目前 17 棵樹是否造成 Underfitting。**
+
+保留相同 Features、訓練資料、CV 切分及 Hyperparameters，固定不同的 `n_estimators`：
+
+```python
+n_estimators_candidates = [
+    17, 30, 50, 100
+]
+```
+
+這個實驗不要再對每組模型使用 Early Stopping 重新選樹數，否則無法比較固定樹數的影響。
+
+每組模型在相同 Fold 上完整訓練與評估。
+
+記錄：
+
+- Training MSE
+- Validation MSE
+- Official Score
+- Accuracy
+- Predicted Return Mean / Std
+- Up Ratio
+- 不同方向的預測數量
+- 各 Fold 的 Score
+
+另外比較原本使用 Inner Early Stopping 的版本。
+
+**判斷條件：**
+
+- 如果樹數增加、預測更有區分度且 CV Score 改善，代表原本可能 Underfit。
+- 如果 Training MSE 改善，但 CV Score 下降，表示增加複雜度可能只是在學習雜訊。
+- 如果樹數增加也無法改善預測分布，應優先檢查 Features 和學習目標。
+
+---
+
+## 6. Experiment 3：Rolling-window Training
+
+**優先度：高**
+
+**目的：確認 2020 年以來的長期資料是否影響對近期市場的適應能力。**
+
+目前使用 Expanding-window Training，即每個 Fold 都使用當時以前的所有資料。
+
+改為比較：
+
+| 模式 | 訓練資料 |
+|---|---|
+| Expanding | 所有歷史資料 |
+| Rolling 3Y | 最近約 756 個交易日 |
+| Rolling 2Y | 最近約 504 個交易日 |
+| Rolling 1Y | 最近約 252 個交易日 |
+
+要求：
+
+- Outer CV 日期完全相同。
+- 各 Fold 只能使用該 Fold 之前的資料。
+- Inner Early Stopping 也必須位於 Fold 前。
+- 若設定 Rolling-window，選定樹數後的 Refit 也要遵守相同的訓練窗口。
+- 不得因 Rolling-window 不同而改變 Test 日期。
+- 先保持相同 Hyperparameters，再比較不同窗口。
+
+比較：
+
+- CV Score
+- Fold Score Std
+- MSE
+- Up Ratio
+- Predicted Return Mean / Std
+- 最近市場期間的表現
+
+**判斷條件：** 如果 Rolling 1Y 或 2Y 在相同 CV 日期上穩定優於 Expanding，表示近期資料可能更有參考價值；如果結果不穩定，則保留 Expanding。
+
+---
+
+## 7. Experiment 4：Regression vs. Classification
+
+**優先度：中高**
+
+**目的：檢查 Regression 預測期望報酬是否真的優於直接分類漲跌。**
+
+建立兩組 LightGBM：
+
+### Model A：Regression
+
+```python
+model = lgb.LGBMRegressor(
+    objective="regression",
+    ...
+)
+
+target = intraday_return
+
+prediction = (
+    model.predict(X) > 0
+).astype(int)
+```
+
+### Model B：Classification
+
+```python
+model = lgb.LGBMClassifier(
+    objective="binary",
+    ...
+)
+
+target = (
+    intraday_return > 0
+).astype(int)
+
+prediction = (
+    model.predict_proba(X)[:, 1] > 0.5
+).astype(int)
+```
+
+兩者保持相同 Features、時間切分與可比的模型參數。
+
+Regression 使用 MSE 作為訓練損失；Classification 使用 Binary Log Loss。
+
+比較：
+
+- Official Score
+- Accuracy
+- Up Ratio
+- 每個 Fold 的 Score
+- 每日預測方向的差異
+- 在極端漲跌日期的表現
+
+如果兩個模型各自具有互補的預測能力，再進一步研究 Ensemble。
+
+Ensemble 必須先適當校準兩種模型輸出的尺度，再透過時間順序的驗證資料選擇權重；不能直接將報酬率與機率相加。
+
+---
+
+## 8. Experiment 5：US Features 的資訊時點與 Fallback
+
+**優先度：中高（正式提交前的工程改善）**
+
+目前 `us_features.py` 假設每天 08:25 進行預測，因此能使用當天早上已經公布的美股資料。
+
+但近期因工作站故障，需要提前一天執行預測，可能造成訓練與實際推論使用的資訊時間不同。
+
+建議比較：
+
+| 模型 | 資料條件 |
+|---|---|
+| Baseline | 不使用美股資訊 |
+| US Normal | 預測當日 08:25 前可取得的美股資訊 |
+| US Fallback | 僅使用實際提前執行時已知的美股資訊 |
+
+要求：
+
+- 所有版本使用相同的 CV 日期。
+- Fallback 的歷史資料必須模擬實際提前執行的時間，不能使用理論上隔天清晨才取得的資料。
+- 不要直接將 US Features 向前或向後平移一列而不檢查交易時區與假日。
+- 記錄每次預測各美股資料的最新交易日。
+- 比較 US Normal、US Fallback、Baseline 的 Out-of-sample Score。
+- 在外部資料不可用或過期時，允許切換至不依賴美股的模型。
+
+若 US Fallback 長期不如 Baseline，提前預測時可能應使用 Baseline，而不是繼續使用過期的 US Features。
+
+---
+
+## 9. 實驗輸出格式
+
+建議建立獨立目錄：
+
+```text
+experiments/
+├── baseline_diagnostics/
+├── threshold_calibration/
+├── fixed_iterations/
+├── rolling_window/
+├── classification_vs_regression/
+└── us_fallback/
+```
+
+每個實驗至少產生：
+
+- `config.json`：完整實驗設定、資料截止日期、參數和程式版本
+- `metrics.json`：CV 統計結果
+- `fold_metrics.csv`：各 Fold 結果
+- `daily_metrics.csv`：各交易日結果
+- `validation_predictions.csv`：OOF 原始預測
+- `report.md`：結論及與 Baseline 的差異
+
+另外產生整體比較表 `experiments/summary.csv`，包括：
+
+| Experiment | CV Score | Score Std | Accuracy | MSE | Up Ratio | Return Std |
+|---|---|---|---|---|---|---|
+
+所有實驗結束後整理一份 `experiments/final_report.md`，內容必須包含：
+
+1. 原本模型大量預測 0 的主要可能原因。
+2. 各實驗相較 Baseline 的改善幅度。
+3. 改善是否跨多個 Fold 穩定成立。
+4. 是否存在 MSE 改善但官方 Score 下降的現象。
+5. 哪些方法值得保留，哪些應該放棄。
+6. 最終推薦的模型設定，以及支持它的 Out-of-sample 證據。
+
+不要僅以整體平均分數最高就宣稱某個方法最好；須考慮 Fold 間的穩定性與實驗次數造成的選擇偏差。
+
+---
+
+## 10. 執行順序
+
+按照下列順序實作，前一階段的診斷結果應決定後一階段是否有必要執行。
+
+- [ ] Experiment 0：Baseline Diagnostics
+- [ ] Experiment 1：Threshold Calibration
+- [ ] Experiment 2：固定樹數比較
+- [ ] Experiment 3：Rolling-window 比較
+- [ ] Experiment 4：Regression vs. Classification
+- [ ] Experiment 5：US Normal vs. Fallback
+
+優先完成前四項，再根據結果決定是否需要花額外成本進行 Classification 和 Ensemble。
+
+## 11. 實作限制
+
+- 不得直接修改現有 Production Model 的模型檔案。
+- 不得覆蓋原本的 Baseline 訓練結果。
+- 儘量重用 `features.py`、`us_features.py`、`validation.py` 和現有訓練函式。
+- 將新增實驗設計為獨立模組或 Script，避免把所有測試邏輯混入 `train.py`。
+- 必須保留可重現的實驗設定與結果。
+- 在模型選擇結束前，不得使用 Independent Test 進行調參；若既有 Test 已多次用於選擇決策，應以新的未見日期做最終評估。
+- 不得使用預測日截止時間之後才可取得的任何資料。
+- 最後產生的 Production Model 必須仍然能透過現有 `predict.py` 輸出合法的 0/1 CSV。
+
+**最終目標不是減少全 0 的天數，而是在不使用未來資訊的情況下，提高未見交易日的官方 Score。**
+

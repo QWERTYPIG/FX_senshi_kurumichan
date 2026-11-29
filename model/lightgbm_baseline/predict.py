@@ -9,6 +9,7 @@ import pandas as pd
 
 from features import DATA_DIR, HISTORY_DIR, FEATURES, FEATURE_VERSION, MODEL_DIR, TEMPLATE, build_dataset, read_template
 from us_features import US_DATA_DIR, US_FEATURES, US_FEATURE_VERSION, add_us_features, us_coverage
+from diagnostics import prediction_warnings, summarize_predictions
 
 
 def prediction_template(template_path, date, stock_ids):
@@ -72,17 +73,47 @@ def main():
     if frame["feature_date"].isna().any() or (age > args.max_history_age_days).any():
         raise ValueError("Missing or stale price history; synchronize data before predicting")
     if feature_set == "us":
-        frame = add_us_features(frame, args.us_data_dir)
+        frame = add_us_features(frame, args.us_data_dir, forecast_mode=metadata.get("forecast_mode", "normal"))
         if not us_coverage(frame).all():
             raise ValueError("US history is missing, stale or lacks rolling warm-up; run script/update_us.py")
     model = lgb.Booster(model_file=str(args.artifacts_dir / "model.txt"))
-    frame["prediction"] = (model.predict(frame[features]) > metadata["threshold"]).astype(int)
+    frame["predicted_return"] = model.predict(frame[features])
+    summary = summarize_predictions(frame, frame["predicted_return"].to_numpy(), metadata["threshold"])
+    frame["prediction"] = (frame["predicted_return"] > metadata["threshold"]).astype(int)
+    summary.update(model_directory=str(args.artifacts_dir.resolve()), feature_set=feature_set,
+                   trained_through=metadata["trained_through"], trees=model.num_trees(), threshold=metadata["threshold"],
+                   prediction_kind=metadata.get("prediction_kind", "return"), forecast_mode=metadata.get("forecast_mode", "normal"))
+    print(f"Model: {summary['model_directory']}, trained through {summary['trained_through']}, "
+          f"features={feature_set}, trees={summary['trees']}, threshold={summary['threshold']:.6f}")
+    for day in summary["days"]:
+        day["warnings"] = prediction_warnings(day)
+        print(f"{day['date']}: up={day['up']}, down={day['down']}, "
+              f"{summary['prediction_kind']}=[{day['raw_min']:.6%}, {day['raw_max']:.6%}], "
+              f"distinct_raw={day['distinct_raw_predictions']}, "
+              f"TW source={day.get('taiwan_source_start')}..{day.get('taiwan_source_end')}, "
+              f"US age={day.get('us_max_age_days', 'N/A')} days")
+        for warning in day["warnings"]:
+            print(f"注意：{warning}")
     lookup = frame.pivot(index="stock_id", columns="date", values="prediction")
     for date in dates:
         template[date] = lookup.loc[stock_ids, pd.Timestamp(date)].to_numpy()
     # Do not touch an existing prediction until all checks and inference succeed.
     temp = args.output.with_suffix(".csv.tmp")
     template.to_csv(temp, index=False)
+    columns = ["date", "stock_id", "feature_date", "predicted_return", "prediction"]
+    if "us_age_days" in frame:
+        columns.append("us_age_days")
+    details_path = args.output.with_name(args.output.stem + "_details.csv")
+    details_temp = details_path.with_suffix(".csv.tmp")
+    renames = {"stock_id": "id"}
+    if summary["prediction_kind"] == "probability":
+        renames["predicted_return"] = "probability"
+    frame[columns].rename(columns=renames).to_csv(details_temp, index=False)
+    details_temp.replace(details_path)
+    summary_path = args.output.with_name(args.output.stem + "_diagnostics.json")
+    summary_temp = summary_path.with_suffix(".json.tmp")
+    summary_temp.write_text(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    summary_temp.replace(summary_path)
     temp.replace(args.output)
     print(f"Wrote {args.output}: {len(stock_ids)} stocks, {len(dates)} dates")
 

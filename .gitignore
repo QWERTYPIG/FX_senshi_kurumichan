@@ -9,3 +9,4 @@ data.zip
 **/__pycache__/
 model/*/prediction.csv
 us_data/
+experiments/

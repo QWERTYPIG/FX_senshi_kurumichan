@@ -1,2 +1,4 @@
 artifacts/
 prediction.csv
+prediction_details.csv
+prediction_diagnostics.json

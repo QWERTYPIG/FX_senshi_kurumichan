@@ -56,6 +56,26 @@ class USFeatureTests(unittest.TestCase):
             actual = source.loc[source["source_date"] == pd.Timestamp(day), "available_at"].iloc[0]
             self.assertEqual(actual, pd.Timestamp(available, tz="Asia/Taipei"))
 
+    def test_advance_forecast_excludes_next_morning_release(self):
+        query = self.query("2026-03-10", "2026-03-09")
+        result = add_us_features(query, self.root, forecast_mode="previous_calendar_day_18", include_provenance=True)
+        self.assertEqual(result.iloc[0]["us_spy_source_date"], pd.Timestamp("2026-03-06"))
+        self.assertEqual(result.iloc[0]["us_spy_since_tw_close"], 0)
+        self.assertLessEqual(result.iloc[0]["us_spy_available_at"], result.iloc[0]["us_forecast_at"])
+
+    def test_monday_calendar_and_previous_trading_day_are_different(self):
+        query = self.query("2026-03-09", "2026-03-06")
+        calendar = add_us_features(query, self.root, forecast_mode="previous_calendar_day_18", include_provenance=True)
+        trading = add_us_features(query, self.root, forecast_mode="previous_trading_day_18", include_provenance=True)
+        self.assertEqual(calendar.iloc[0]["us_spy_source_date"], pd.Timestamp("2026-03-06"))
+        self.assertEqual(trading.iloc[0]["us_spy_source_date"], pd.Timestamp("2026-03-05"))
+
+    def test_previous_market_day_cutoff_is_shared_across_stocks(self):
+        query = pd.DataFrame({"date": pd.to_datetime(["2026-03-10", "2026-03-10"]),
+                              "feature_date": pd.to_datetime(["2026-03-09", "2026-03-06"])})
+        result = add_us_features(query, self.root, forecast_mode="previous_trading_day_18", include_provenance=True)
+        self.assertEqual(result["us_forecast_at"].nunique(), 1)
+
     def test_coverage_requires_warmup_and_rejects_stale_prices(self):
         first = add_us_features(self.query("2026-01-05", "2026-01-02"), self.root)
         self.assertFalse(us_coverage(first).iloc[0])
