@@ -56,16 +56,16 @@ manager 可透過「重新訓練＋預測」使用此模型。每次訓練重新
 ## Logistic regression
 
 `model/logistic_regression/` 提供依報酬絕對值加權的 logistic regression，附上原專案訓練至
-2026-05-29 的模型，可直接透過 manager 預測；`usage.txt` 同時提供重新訓練指令。
+2026-11-20 的模型（僅接受此日期之後的預測），可直接透過 manager 預測；`usage.txt` 同時提供重新訓練指令。
 
 ```sh
 .venv/bin/python -m pip install -r model/logistic_regression/requirements.txt
 .venv/bin/python model/logistic_regression/predict.py --template /path/to/daily_sample_submission.csv --output model/logistic_regression/prediction.csv
 ```
 
-預設重訓保留 Phase 1 的時間切分，只使用 2026-05-31 以前的標籤；需要包含更近期資料時，
-請指定 `--train-end` 與 `--validation-start`。資料目錄必須包含完整歷史，僅有九月以後的更新資料
-無法執行預設重訓。特徵、資料需求、日期限制與參數詳見 [模型說明](model/logistic_regression/README.md)。
+Manager 每次重訓使用最新有效行情標籤，驗證區間從 2026-09-01 開始，
+聯合搜尋九個 L2 強度及 0、63、126、252 個交易日的時間衰減半衰期後重新擬合。
+訓練合併 `basic_data/` 原始歷史與 `data/` 近期資料。特徵、資料需求、日期限制與參數詳見 [模型說明](model/logistic_regression/README.md)。
 
 ## 美國日線資料（FinMind）
 
