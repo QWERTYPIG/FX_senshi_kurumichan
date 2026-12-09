@@ -11,6 +11,37 @@ from scipy.special import expit
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(__file__).resolve().parent
 
+FEATURE_VERSION = 2
+ROLLING_WINDOW = 60
+ROLLING_MIN_PERIODS = 20
+ROLLING_COLUMNS = ('intraday', 'return_5', 'volatility_20', 'volume_ratio', 'log_volume')
+
+
+def apply_rolling_normalization(panel):
+    """Replace five causal inputs with per-stock trailing z-scores.
+
+    The current feature observation is included: its price/volume source already
+    predates the target date. No target values or future observations are used.
+    Keep build_data() raw so historical experiments remain reproducible.
+    """
+    panel = panel.sort_values(['stock_id', 'date']).reset_index(drop=True).copy()
+    grouped = panel.groupby('stock_id', sort=False)
+    normalized = {}
+    for column in ROLLING_COLUMNS:
+        mean = grouped[column].transform(
+            lambda values: values.rolling(ROLLING_WINDOW, min_periods=ROLLING_MIN_PERIODS).mean())
+        std = grouped[column].transform(
+            lambda values: values.rolling(ROLLING_WINDOW, min_periods=ROLLING_MIN_PERIODS).std())
+        normalized[column] = ((panel[column] - mean) / std.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
+    for column, values in normalized.items():
+        panel[column] = values
+    return panel.rename(columns={column: 'rolling_' + column for column in ROLLING_COLUMNS})
+
+
+def build_model_data(data_dir, template, update_dir=None):
+    """Active v2 feature pipeline, shared by manager training and inference."""
+    return apply_rolling_normalization(build_data(data_dir, template, update_dir))
+
 
 def load_history(data_dir, update_dir, relative_path, end_date):
     paths = [data_dir / relative_path]
@@ -127,6 +158,7 @@ def fit(frame, features, penalty=0.01, half_life=0):
     reg[0, 0] = 0
     magnitude_beta = np.linalg.solve(x.T @ x + reg, x.T @ np.abs(r))
     return dict(features=features, median=median, mean=mean, std=std, beta=result.x,
+                feature_version=FEATURE_VERSION if all("rolling_" + c in features for c in ROLLING_COLUMNS) else 1,
                 magnitude_beta=magnitude_beta, magnitude_floor=float(np.mean(np.abs(r)) * .01),
                 optimizer_iterations=int(result.nit), penalty=penalty, half_life=half_life)
 

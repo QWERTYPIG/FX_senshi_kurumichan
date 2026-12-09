@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 from common import ROOT, DATA_DIR, BASIC_DATA_DIR, MODEL_DIR, read_template, encode
-from features import build_data, load_history, fit, predict, metrics
+from features import build_model_data, FEATURE_VERSION, load_history, fit, predict, metrics
 
 
 def main():
@@ -45,7 +45,7 @@ def main():
     else:
         cutoff = pd.Timestamp(args.train_end)
     template = pd.DataFrame({'id':ids, cutoff.strftime('%Y-%m-%d'):0})
-    panel = build_data(history_dir, template, update_dir=update_dir)
+    panel = build_model_data(history_dir, template, update_dir=update_dir)
     features = encode(panel, ids)
     train = panel[panel.target.notna() & panel.stock_source_date.notna() & (panel.date <= cutoff)]
     early = train[train.date < pd.Timestamp(args.validation_start)]
@@ -61,11 +61,11 @@ def main():
             print(json.dumps(trial), flush=True)
     best = max(trials, key=lambda t:(t['score'], t['half_life'] == 0, t['penalty'], t['half_life']))
     model = fit(train, features, best['penalty'], half_life=best['half_life'])
-    metadata = dict(feature_version=1, stock_ids=ids, trained_through=str(train.date.max().date()), selected_penalty=best['penalty'], selected_half_life=best['half_life'], validation_strategy='single_split')
+    metadata = dict(feature_version=FEATURE_VERSION, stock_ids=ids, trained_through=str(train.date.max().date()), selected_penalty=best['penalty'], selected_half_life=best['half_life'], validation_strategy='single_split')
     args.artifacts_dir.mkdir(parents=True, exist_ok=True)
     with (args.artifacts_dir/'model.pkl').open('wb') as f:
         pickle.dump(model,f)
-    for name, value in [('metadata.json',metadata),('metrics.json',dict(validation=best,regularization_trials=trials,training_rows=len(train), selection_metric='validation score'))]:
+    for name, value in [('metadata.json',metadata),('metrics.json',dict(feature_version=FEATURE_VERSION,validation=best,regularization_trials=trials,training_rows=len(train), selection_metric='validation score'))]:
         (args.artifacts_dir/name).write_text(json.dumps(value,indent=2)+'\n')
     pd.DataFrame(trials).to_csv(args.artifacts_dir/'regularization_search.csv',index=False)
     print(json.dumps(metadata,indent=2))

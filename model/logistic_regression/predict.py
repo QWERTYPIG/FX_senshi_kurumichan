@@ -6,13 +6,14 @@ import pickle
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from common import DATA_DIR, MODEL_DIR, TEMPLATE, read_template, encode
-from features import build_data, predict
+from common import DATA_DIR, BASIC_DATA_DIR, MODEL_DIR, TEMPLATE, read_template, encode
+from features import build_model_data, FEATURE_VERSION, predict
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-dir',type=Path,default=DATA_DIR)
+    parser.add_argument('--basic-data-dir',type=Path,default=BASIC_DATA_DIR)
     selection=parser.add_mutually_exclusive_group()
     selection.add_argument('--template',type=Path,default=TEMPLATE)
     selection.add_argument('--date')
@@ -21,8 +22,8 @@ def main():
     parser.add_argument('--max-history-age-days',type=int,default=10)
     args=parser.parse_args()
     metadata=json.loads((args.artifacts_dir/'metadata.json').read_text())
-    if metadata['feature_version'] != 1:
-        raise ValueError('Feature version changed; retrain')
+    if metadata['feature_version'] != FEATURE_VERSION:
+        raise ValueError('Feature version changed (rolling normalization requires v2); retrain')
     template=(pd.DataFrame({'id':metadata['stock_ids'],pd.Timestamp(args.date).strftime('%Y-%m-%d'):0})
               if args.date else read_template(args.template))
     ids=template.id.tolist()
@@ -31,7 +32,10 @@ def main():
     dates=pd.to_datetime(template.columns[1:])
     if dates.min() <= pd.Timestamp(metadata['trained_through']):
         raise ValueError('Prediction dates must be after the training cutoff')
-    panel=build_data(args.data_dir,template)
+    history_dir = args.basic_data_dir if args.basic_data_dir is not None else args.data_dir
+    update_dir = (args.data_dir if args.basic_data_dir is not None
+                  and args.data_dir.resolve() != history_dir.resolve() else None)
+    panel=build_model_data(history_dir,template,update_dir=update_dir)
     features=encode(panel,ids)
     test=panel[panel.date.isin(dates)].copy()
     for col in ['stock_source_date','global_source_date']:
@@ -40,6 +44,8 @@ def main():
             raise ValueError('Missing or stale history; synchronize data before predicting')
     with (args.artifacts_dir/'model.pkl').open('rb') as f:
         model=pickle.load(f)
+    if model.get('feature_version', 1) != FEATURE_VERSION:
+        raise ValueError('Model artifact feature version differs; retrain')
     if features != model['features']:
         raise ValueError('Feature schema differs; retrain')
     test['predicted_return'],test['weighted_up_probability']=predict(model,test)

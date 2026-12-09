@@ -49,3 +49,7 @@ using no decay and penalty 0.1. It fit 77,624 training rows through May 29 and
 reproduced the original validation score 0.0016091863. Smoke-test artifacts were
 written under `/tmp/logistic_manager_split_smoke`; deployment artifacts were
 not replaced. `git diff --check` passed.
+
+## December 9, 2026 update
+
+The earlier verification above describes the original training-only fix. Both training and prediction now merge the basic and recent directories using the same precedence rules. This provides the full warmup history needed by v2 rolling normalization. Without a basic directory, supply complete history in `--data-dir`. Manager training now runs `python train.py --train-end latest --validation-start 2026-09-01` and retains the decay search (0, 63, 126, 252). It includes all available valid labels on each run.

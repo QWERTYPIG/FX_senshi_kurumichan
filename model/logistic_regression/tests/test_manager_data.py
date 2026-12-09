@@ -39,7 +39,7 @@ class ManagerDataTests(unittest.TestCase):
                 with patch.object(sys, 'argv', argv), patch('train.BASIC_DATA_DIR', basic), \
                      patch('train.DATA_DIR', recent), \
                      patch('train.read_template', return_value=pd.DataFrame({'id': ['2330']})), \
-                     patch('train.build_data', return_value=frame) as build, \
+                     patch('train.build_model_data', return_value=frame) as build, \
                      patch('train.encode', return_value=[]), patch('train.fit', return_value={}), \
                      patch('train.predict', side_effect=lambda model, val: (val.target.to_numpy(), None)), \
                      contextlib.redirect_stdout(io.StringIO()):

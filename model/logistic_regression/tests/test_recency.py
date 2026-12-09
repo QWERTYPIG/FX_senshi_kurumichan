@@ -65,7 +65,7 @@ class RecencyTests(unittest.TestCase):
             argv = ['train.py', '--artifacts-dir', out, '--validation-start', '2025-01-03',
                     '--train-end', '2025-01-03', '--penalties', '.1', '--half-lives', '0', '2']
             with patch.object(sys, 'argv', argv), patch('train.read_template', return_value=pd.DataFrame({'id':['x']})), \
-                 patch('train.build_data', return_value=frame), patch('train.encode', return_value=['signal']), \
+                 patch('train.build_model_data', return_value=frame), patch('train.encode', return_value=['signal']), \
                  patch('train.fit', side_effect=checked_fit), \
                  patch('train.predict', side_effect=lambda model, val: (val.signal.to_numpy(), None)), \
                  contextlib.redirect_stdout(io.StringIO()):

@@ -1,11 +1,21 @@
 {
-  "source_directories": [
+  "feature_version": 2,
+  "data_directories": [
     "data",
     "newdata2/data"
   ],
-  "train_end": "2026-11-20",
+  "trained_through": "2026-11-20",
   "validation_start": "2026-09-01",
-  "prediction_date": "2026-11-23",
-  "submission": "submission_2026-11-23_retrained.csv",
-  "details": "predictions_2026-11-23_retrained.csv"
+  "selected_penalty": 1,
+  "rolling_window": 60,
+  "rolling_min_nonmissing": 20,
+  "rolling_ddof": 1,
+  "features": [
+    "intraday",
+    "return_5",
+    "volatility_20",
+    "volume_ratio",
+    "log_volume"
+  ],
+  "prediction_files_generated": false
 }
