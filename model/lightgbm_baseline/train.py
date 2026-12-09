@@ -12,6 +12,8 @@ from features import (DATA_DIR, HISTORY_DIR, FEATURES, FEATURE_VERSION, MODEL_DI
                       build_dataset, discover_stock_ids, read_template)
 from validation import select_iterations, walk_forward_splits
 from us_features import US_DATA_DIR, US_FEATURES, US_FEATURE_VERSION, add_us_features, us_coverage
+from diagnostics import summarize_predictions
+from calibration import THRESHOLDS, choose_threshold, calibration_history
 
 BASE_PARAMS = dict(
     objective="regression", n_estimators=500, learning_rate=0.03,
@@ -45,14 +47,15 @@ def validate_overrides(overrides):
     return overrides
 
 
-def evaluate(frame, predicted_returns):
+def evaluate(frame, predicted_returns, threshold=0):
     actual_returns = frame["intraday_return"].to_numpy()
 
-    prediction = (predicted_returns > 0).astype(int)
+    prediction = (predicted_returns > threshold).astype(int)
 
     contribution = (
         (2 * prediction - 1) * actual_returns
     )
+    diagnostics = summarize_predictions(frame, predicted_returns, threshold)
 
     return {
         "rows": len(frame),
@@ -71,14 +74,19 @@ def evaluate(frame, predicted_returns):
         ),
         "all_up_score": float(actual_returns.mean()),
         "all_down_score": float(-actual_returns.mean()),
+        "prediction_days": diagnostics["prediction_days"],
+        "uniform_direction_days": diagnostics["uniform_direction_days"],
+        "up_predictions": diagnostics["up_predictions"],
+        "down_predictions": diagnostics["down_predictions"],
     }
 
 
-def prediction_rows(frame, predicted_returns, fold=None):
+def prediction_rows(frame, predicted_returns, fold=None, threshold=0):
     result = pd.DataFrame({
         "date": frame["date"].to_numpy(), "id": frame["stock_id"].astype(str).to_numpy(),
         "actual_return": frame["intraday_return"].to_numpy(),
-        "predicted_return": predicted_returns, "prediction": (predicted_returns > 0).astype(int),
+        "predicted_return": predicted_returns, "prediction": (predicted_returns > threshold).astype(int),
+        "threshold": threshold,
     })
     if fold is not None:
         result.insert(0, "fold", fold)
@@ -104,7 +112,10 @@ def main():
     parser.add_argument("--test-days", type=int, default=20, help="Untouched final test trading dates")
     parser.add_argument("--early-stop-days", type=int, default=20, help="Inner tuning dates before each outer fold")
     parser.add_argument("--min-train-days", type=int, default=252, help="Minimum inner training dates in the first fold")
+    parser.add_argument("--threshold-calibration", choices=("chronological", "none"), default="chronological",
+                        help="Choose thresholds using earlier out-of-fold predictions only (default)")
     args = parser.parse_args()
+    warmup_folds = 2 if args.threshold_calibration == "chronological" else 0
     features = FEATURES + US_FEATURES if args.feature_set == "us" else FEATURES
     params_path = args.params
     saved = args.artifacts_dir / "best_params.json"
@@ -131,7 +142,7 @@ def main():
     dates = sorted(frame["date"].unique())
     try:
         splits, test_start = walk_forward_splits(
-            dates, folds=args.cv_folds, valid_days=args.valid_days, test_days=args.test_days,
+            dates, folds=args.cv_folds + warmup_folds, valid_days=args.valid_days, test_days=args.test_days,
             early_stop_days=args.early_stop_days, min_train_days=args.min_train_days,
         )
     except ValueError as error:
@@ -144,7 +155,8 @@ def main():
     print(f"Training {len(stock_ids)} stocks, evaluating/predicting {len(prediction_stock_ids)} stocks. "
           f"Loaded {len(frame)} rows from {frame['date'].min().date()} "
           f"through {frame['date'].max().date()} (latest available valid labels).")
-    folds, oof_frames, oof_returns = [], [], []
+    folds, oof_frames, oof_returns, oof_thresholds = [], [], [], []
+    calibration_rows, threshold_history = [], []
     for split in splits:
         inner_train = frame[frame["date"] <= split["inner_train_end"]]
         early_stop = frame[(frame["date"] >= split["early_stop_start"]) &
@@ -166,16 +178,32 @@ def main():
         fold_model = lgb.LGBMRegressor(**{**params, "n_estimators": best})
         fold_model.fit(fold_train[features], fold_train["intraday_return"], categorical_feature=["stock_id"])
         predicted = fold_model.predict(valid[features])
+        fold_number = split["fold"] - warmup_folds
+        if fold_number <= 0:
+            calibration_rows.append(prediction_rows(valid, predicted, fold_number))
+            print(f"Calibration warm-up {split['fold']}/{warmup_folds}: {split['valid_start'].date()}..{split['valid_end'].date()}")
+            continue
+        threshold = 0.0
+        if warmup_folds:
+            past = pd.concat(calibration_rows, ignore_index=True)
+            record = calibration_history(past, valid["date"].min(), fold_number)
+            threshold = record["threshold"]
+            threshold_history.append(record)
+        split = {**split, "fold": fold_number}
+        calibration_rows.append(prediction_rows(valid, predicted, fold_number))
         result = {
             **{key: (str(value.date()) if isinstance(value, pd.Timestamp) else value)
                for key, value in split.items()},
             "train_rows": len(fold_train), "train_dates": int(fold_train["date"].nunique()),
             "train_start": str(fold_train["date"].min().date()), "best_iteration": best,
-            "validation": evaluate(valid, predicted),
+            "threshold": threshold,
+            "validation_uncalibrated": evaluate(valid, predicted),
+            "validation": evaluate(valid, predicted, threshold),
         }
         folds.append(result)
         oof_frames.append(valid)
         oof_returns.append(predicted)
+        oof_thresholds.append(threshold)
         print(f"Fold {split['fold']}/{args.cv_folds}: "
               f"{result['valid_start']}..{result['valid_end']}, "
               f"iterations={best}, score={result['validation']['score']:.6f}")
@@ -183,6 +211,8 @@ def main():
     params["n_estimators"] = selected_iterations
     validation_frame = pd.concat(oof_frames, ignore_index=True)
     validation_returns = np.concatenate(oof_returns)
+    final_threshold = choose_threshold(pd.concat(calibration_rows, ignore_index=True)) if warmup_folds else 0.0
+    validation_thresholds = np.concatenate([np.full(len(f), t) for f, t in zip(oof_frames, oof_thresholds)])
     fold_summary = {
         metric: {"mean": float(np.mean(values)), "std": float(np.std(values, ddof=0)),
                  "min": float(np.min(values)), "max": float(np.max(values))}
@@ -203,14 +233,20 @@ def main():
             "iteration_selection": "median of inner early-stopping best iterations, rounded down",
             "positive_score_folds": sum(fold["validation"]["score"] > 0 for fold in folds),
         },
-        "validation": evaluate(validation_frame, validation_returns),
+        "validation": evaluate(validation_frame, validation_returns, validation_thresholds),
+        "validation_uncalibrated": evaluate(validation_frame, validation_returns),
+        "threshold_calibration": {"method": args.threshold_calibration, "warmup_folds": warmup_folds,
+                                  "candidates": list(THRESHOLDS) if warmup_folds else [],
+                                  "history": threshold_history, "final_threshold": final_threshold},
         "search_params": {**BASE_PARAMS, **overrides},
         "parameter_source": str(params_path.resolve()) if params_path else "baseline",
     }
     args.artifacts_dir.mkdir(parents=True, exist_ok=True)
-    pd.concat([prediction_rows(f, p, split["fold"])
-               for f, p, split in zip(oof_frames, oof_returns, splits)], ignore_index=True).to_csv(
+    pd.concat([prediction_rows(f, p, fold["fold"], t)
+               for f, p, fold, t in zip(oof_frames, oof_returns, folds, oof_thresholds)], ignore_index=True).to_csv(
                    args.artifacts_dir / "validation_predictions.csv", index=False)
+    pd.DataFrame(threshold_history).to_csv(args.artifacts_dir / "threshold_history.csv", index=False)
+    pd.concat(calibration_rows, ignore_index=True).to_csv(args.artifacts_dir / "calibration_predictions.csv", index=False)
     pd.json_normalize(folds).to_csv(args.artifacts_dir / "fold_metrics.csv", index=False)
     if args.validation_only:
         (args.artifacts_dir / "metrics.json").write_text(
@@ -220,7 +256,8 @@ def main():
     # Only evaluate test after the parameters have been fixed.
     model = lgb.LGBMRegressor(**params)
     model.fit(train[features], train["intraday_return"], categorical_feature=["stock_id"])
-    metrics["test"] = evaluate(test, model.predict(test[features]))
+    metrics["test"] = evaluate(test, model.predict(test[features]), final_threshold)
+    metrics["test_uncalibrated"] = evaluate(test, model.predict(test[features]))
     # Freeze iteration count, then refit on ALL allowed dates for future inference.
     # The saved model's full-history outputs must not be used to report test scores.
     final = lgb.LGBMRegressor(**params)
@@ -238,7 +275,8 @@ def main():
         "data_sources": {"history_dir": str(args.history_dir.resolve()),
                          "data_dir": str(args.data_dir.resolve()),
                          "overlap_policy": "live row replaces historical row"},
-        "threshold": 0, "params": params,
+        "threshold": final_threshold, "params": params,
+        "threshold_calibration": metrics["threshold_calibration"],
         "us_data_dir": str(args.us_data_dir.resolve()) if args.feature_set == "us" else None,
         "us_availability_assumption": "08:10 Asia/Taipei after NY session close; forecast 08:25" if args.feature_set == "us" else None,
         "validation_method": "expanding_window", "cv_folds": args.cv_folds,
@@ -252,7 +290,7 @@ def main():
             json.dumps(content, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     pd.DataFrame({"feature": features, "gain": final.booster_.feature_importance("gain")}).sort_values(
         "gain", ascending=False).to_csv(args.artifacts_dir / "feature_importance.csv", index=False)
-    prediction_rows(test, model.predict(test[features])).to_csv(args.artifacts_dir / "test_predictions.csv", index=False)
+    prediction_rows(test, model.predict(test[features]), threshold=final_threshold).to_csv(args.artifacts_dir / "test_predictions.csv", index=False)
     print(json.dumps(metrics, indent=2, ensure_ascii=False))
     print(f"Saved deployment model trained through {metadata['trained_through']} to {args.artifacts_dir}")
 

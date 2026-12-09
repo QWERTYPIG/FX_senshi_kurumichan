@@ -61,6 +61,12 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(metrics["validation"]["rows"], 12)
             self.assertEqual(len(metrics["cross_validation"]["folds"]), 2)
             oof = pd.read_csv(artifacts / "validation_predictions.csv")
+            calibration = second["threshold_calibration"]
+            self.assertEqual(calibration["method"], "chronological")
+            self.assertEqual(second["threshold"], calibration["final_threshold"])
+            for record, (_, group) in zip(calibration["history"], oof.groupby("fold")):
+                self.assertLess(record["calibration_end"], group["date"].min())
+                self.assertTrue((group["threshold"] == record["threshold"]).all())
             self.assertFalse(oof.duplicated(["date", "id"]).any())
             self.assertLess(oof["date"].max(), metrics["test"]["start"])
             output = root / "prediction.csv"
@@ -81,6 +87,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(third["params"]["n_estimators"], second["params"]["n_estimators"])
             self.assertEqual(changed_metrics["cross_validation"], metrics["cross_validation"])
             self.assertEqual(changed_metrics["validation"], metrics["validation"])
+            self.assertEqual(third["threshold_calibration"], calibration)
             self.assertNotEqual(changed_metrics["test"]["mse"], metrics["test"]["mse"])
 
 

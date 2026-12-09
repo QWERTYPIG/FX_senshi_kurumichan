@@ -24,17 +24,23 @@ function stat(label, value, detail) { return `<article class="stat"><small>${esc
 function render(s) {
   state = s;
   const c = s.competition || {}, p = c.phase2 || {}, ranks = c.ranks || {}, submissions = c.submissions || {};
-  $('#busy').textContent = s.busy ? '執行中 · ' + s.busy : '待命中';
+  const startup = s.startupSync || {};
+  const startupBlocked = startup.status === 'checking' || startup.status === 'error';
+  $('#startup-status').textContent = startup.status === 'checking'
+    ? '啟動檢查中，正在確認資料版本並補齊更新。首次美股歷史下載可能需要較長時間。'
+    : startup.status === 'error' ? '啟動檢查未完成：' + startup.error + '。系統會自動重試，也可按同步按鈕立即重試。'
+      : startup.status === 'ready' ? '資料檢查完成 · ' + date(startup.checkedAt) : '';
+  $('#busy').textContent = startupBlocked ? '等待資料更新完成' : s.busy ? '執行中 · ' + s.busy : '待命中';
   $('#sync').textContent = '同步 05:10 / 22:10 · 自動提交 08:30（台北） · 最近檢查 ' + date(s.lastCheck);
   $('#stats').innerHTML = stat('Phase 2 場次', p.tradingDate || '未取得場次', p.deadline ? (p.isOpen ? '截止 ' : '目前未開放 · 截止 ') + date(p.deadline) : '開放交易日當天 09:00（台北時間）截止') + stat('剩餘提交額度', p.remaining ?? '待確認', '選用模型：' + (s.selected || '尚未選擇')) + stat('Phase 1 排名', ranks.phase1?.rank ?? '—', '參賽隊伍 ' + (ranks.phase1?.totalTeams ?? '—')) + stat('Phase 2 模擬總排名', ranks.phase2?.mockFinalRank ?? '—', '累積平均名次 ' + (ranks.phase2?.cumulativeAverageRank ?? '—'));
   $('#selected').textContent = s.selected ? '提交模型 / ' + s.selected : '尚未選擇提交模型';
   $('#auto').checked = s.autoSubmit;
   $('#batch-order').textContent = '提交順序：' + (s.submissionOrder || []).join(' → ');
   const submissionPending = s.pending.some(key => key === 'submit:' || key === 'scheduled-submit:');
-  $('#submit').disabled = !s.selected || submissionPending;
+  $('#submit').disabled = !s.selected || submissionPending || startupBlocked;
   const lastResult = s.events.find(event => event.submission);
   const receipt = submissions.phase2?.latest;
-  const submissionStatus = submissionPending
+  const submissionStatus = startupBlocked ? '等待啟動資料檢查與更新完成。' : submissionPending
     ? (s.busy === 'submit:' || s.busy === 'scheduled-submit:' ? '正在檢查或提交，請稍候。' : '提交已排隊。')
     : lastResult ? `${date(lastResult.at)} · ${lastResult.message}`
       : receipt ? `官方最新收件 ${date(receipt.submittedAt)} · ${receipt.tradingDate} · ${receipt.status}`

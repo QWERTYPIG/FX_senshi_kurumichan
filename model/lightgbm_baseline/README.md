@@ -232,6 +232,40 @@ score = mean((2 * prediction - 1) * intraday_return)
 
 ## 預測與 manager
 
+訓練預設啟用時間順序門檻校準（`--threshold-calibration chronological`），
+`usage.txt` 的 manager 重訓指令也已啟用。先在正式五折之前額外產生兩折 OOF
+（預設共 40 個交易日），每一正式折只用更早 OOF 的標籤選門檻。
+候選門檻為 `[-0.002, -0.001, -0.0005, -0.00025, 0, 0.00025, 0.0005]`，
+依各折競賽 score 的平均選擇，同分優先接近 0。暖身折不納入正式 CV 成績或輪數中位數。
+這需要比原本多兩折的歷史資料；不足時會明確報錯。
+
+部署門檻使用全部 test 之前的 OOF（含暖身折）重新選擇，保存於 `metadata.json`
+的 `threshold`；test 不參與門檻選擇。`predict.py` 自動套用，回歸預測值大於
+門檻時輸出 1，否則輸出 0。每次重訓會重新校準；不強制每天的漲跌比例。
+`threshold_history.csv` 可追蹤各折門檻及校準資料截止日，
+`calibration_predictions.csv` 保存含暖身折的原始 OOF。
+`metrics.json` 的 `validation` 是逐折時間順序校準成績，`validation_uncalibrated`
+是同一批預測使用零門檻的成績；`test` 與 `test_uncalibrated` 也可成對比較。
+如需零門檻，訓練時指定 `--threshold-calibration none`。
+
+`improve.txt` 的六項實驗結果見 [改良實驗總報告](../../experiments/final_report.md)
+與 [完整比較表](../../experiments/summary.csv)。實驗不覆寫 production 模型或 `usage.txt`。
+`predict.py` 可讀取實驗 metadata 的 `forecast_mode`（正常早晨、前一曆日 18:00、
+前一交易日 18:00）與 `prediction_kind`（回歸報酬、分類機率），維持訓練／推論一致。
+普通模型沒有這些欄位時，仍採原本的正常早晨回歸模式。
+
+每次預測會在 manager Log 印出模型目錄、訓練截止日、漲跌支數、原始預測報酬範圍、
+台股來源日期與美股資料年齡。同時在輸出 CSV 旁保存 `prediction_details.csv`
+（逐股票原始報酬、方向、來源日期）與 `prediction_diagnostics.json`（每日摘要）。
+若指定其他輸出檔名，診斷檔會使用相同檔名前綴。這些是最新一次預測的診斷；
+manager 歷史執行仍可從封存的 Log 查看摘要。
+
+全部預測為 0/1 不一定代表寫檔錯誤：各股票回歸值可以不同，但都在 0 的同一側，
+尤其美股共通因子可能主導整天方向。程式會提示這種情況；訓練結果也新增
+`uniform_direction_days`、`prediction_days` 與漲跌預測筆數。非有限預測值會直接拒絕，
+不會把 NaN 靜默轉成 0。來源超過 3 個日曆日會提醒檢查休市或同步狀態；
+原有 10 日台股、7 日美股的硬性時效檢查保持不變。
+
 直接執行時，預設讀取 `MANAGER_TEMPLATE`，未設定時讀取 manager 最近產生的
 `manager_data/template.csv`，不再使用舊的 Phase 1 模板。這份檔案可能是之前場次
 留下的模板，請確認日期；若不存在，程式會提示明確指定日期或模板。

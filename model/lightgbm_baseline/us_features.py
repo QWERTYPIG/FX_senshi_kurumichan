@@ -46,13 +46,23 @@ def load_us_session_features(directory, symbol):
     }).reset_index(drop=True)
 
 
-def add_us_features(frame, directory=US_DATA_DIR):
+def add_us_features(frame, directory=US_DATA_DIR, *, forecast_mode="normal", include_provenance=False):
     """Join by information availability, never by a same-date CSV join."""
     queries = frame[["date", "feature_date"]].drop_duplicates().copy()
     queries["_forecast_at"] = queries["date"].dt.tz_localize("Asia/Taipei") + pd.Timedelta(hours=8, minutes=25)
+    if forecast_mode == "previous_calendar_day_18":
+        queries["_forecast_at"] = queries["_forecast_at"].dt.normalize() - pd.Timedelta(days=1) + pd.Timedelta(hours=18)
+    elif forecast_mode == "previous_trading_day_18":
+        previous_market_day = queries.groupby("date")["feature_date"].transform("max")
+        queries["_forecast_at"] = previous_market_day.dt.tz_localize("Asia/Taipei") + pd.Timedelta(hours=18)
+    elif forecast_mode != "normal":
+        raise ValueError(f"Unknown US forecast mode: {forecast_mode}")
     queries["_previous_tw_close"] = queries["feature_date"].dt.tz_localize("Asia/Taipei") + pd.Timedelta(hours=13, minutes=30)
     queries = queries.sort_values("_forecast_at").reset_index(drop=True)
+    if (queries["_previous_tw_close"] > queries["_forecast_at"]).any():
+        raise ValueError("Taiwan features contain information after the requested forecast time")
     ages = []
+    provenance = []
     for symbol in SYMBOLS:
         source = load_us_session_features(directory, symbol).sort_values("available_at")
         latest = pd.merge_asof(queries[["_forecast_at"]], source, left_on="_forecast_at",
@@ -66,6 +76,11 @@ def add_us_features(frame, directory=US_DATA_DIR):
             right_on="available_at", direction="backward",
         ).set_index("_row")["price"].reindex(queries.index)
         prefix = f"us_{symbol.lower()}"
+        if include_provenance:
+            for column in ("source_date", "available_at"):
+                name = f"{prefix}_{column}"
+                queries[name] = latest[column].to_numpy()
+                provenance.append(name)
         queries[f"{prefix}_ret1"] = latest["ret1"].to_numpy()
         queries[f"{prefix}_ret5"] = latest["ret5"].to_numpy()
         queries[f"{prefix}_since_tw_close"] = latest["price"].to_numpy() / previous - 1
@@ -78,7 +93,10 @@ def add_us_features(frame, directory=US_DATA_DIR):
     queries["us_semis_relative"] = queries["us_smh_ret1"] - queries["us_spy_ret1"]
     queries["us_tsm_relative"] = queries["us_tsm_ret1"] - queries["us_smh_ret1"]
     queries["us_nvda_relative"] = queries["us_nvda_ret1"] - queries["us_smh_ret1"]
-    return frame.merge(queries[["date", "feature_date", *US_FEATURES]], on=["date", "feature_date"],
+    if include_provenance:
+        queries["us_forecast_at"] = queries["_forecast_at"]
+        provenance.append("us_forecast_at")
+    return frame.merge(queries[["date", "feature_date", *US_FEATURES, *provenance]], on=["date", "feature_date"],
                        how="left", validate="many_to_one").replace([np.inf, -np.inf], np.nan)
 
 

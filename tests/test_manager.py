@@ -43,7 +43,10 @@ class ManagerTests(unittest.TestCase):
         b = self.archive('b.zip', 'date,value\n2026-11-06,1\n', (2026,11,7,22,0,0))
         first = unpack(a, self.root / 'data')
         self.assertFalse((self.root / 'data/market/2317.csv').exists())
+        saved_file = self.root / 'data/market/2330.csv'
+        identity = saved_file.stat().st_ino
         self.assertEqual(first, unpack(b, self.root / 'data'))
+        self.assertEqual(saved_file.stat().st_ino, identity)
         c = self.archive('c.zip', 'date,value\n2026-11-06,2\n')
         self.assertNotEqual(first, unpack(c, self.root / 'data'))
 
