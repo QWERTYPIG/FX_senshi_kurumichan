@@ -52,6 +52,8 @@
     "3293",
     "2609"
   ],
-  "trained_through": "2026-11-20",
-  "selected_penalty": 1
+  "trained_through": "2026-12-10",
+  "selected_penalty": 1,
+  "selected_half_life": 0,
+  "validation_strategy": "single_split"
 }
