@@ -68,12 +68,16 @@ def evaluate(frame: pd.DataFrame, prediction: np.ndarray) -> dict[str, Any]:
     if not np.isfinite(actual).all() or not np.isin(binary, [0, 1]).all():
         raise ValueError("Evaluation values must be finite returns and binary predictions")
     contribution = (2 * binary - 1) * actual
+    actual_up = actual > 0
     return {
         "rows": int(len(frame)),
         "dates": int(frame["date"].nunique()),
         "start": str(frame["date"].min().date()),
         "end": str(frame["date"].max().date()),
-        "accuracy": float(np.mean(binary == (actual > 0))),
+        "accuracy": float(np.mean(binary == actual_up)),
+        "error_rate": float(np.mean(binary != actual_up)),
+        "prediction_up_rate": float(binary.mean()),
+        "all_down_accuracy": float(np.mean(~actual_up)),
         "score": float(np.mean(contribution)),
         "all_up_score": float(np.mean(actual)),
         "all_down_score": float(-np.mean(actual)),

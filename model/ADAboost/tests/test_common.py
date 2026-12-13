@@ -8,7 +8,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import evaluate, read_template, walk_forward_splits
-from train import select_threshold
+from rebound import preopen_market_return, rebound_predictions
+from train import select_threshold, training_weights
 
 
 class CommonTests(unittest.TestCase):
@@ -41,18 +42,44 @@ class CommonTests(unittest.TestCase):
         self.assertAlmostEqual(result["score"], 0.015)
         self.assertEqual(result["accuracy"], 1.0)
 
+    def test_recent_weights_use_local_training_end_and_calendar_days(self):
+        dates = pd.Series(pd.to_datetime(["2026-11-19", "2026-11-05", "2026-11-06", "2026-10-22"]))
+        weights = training_weights(dates, recent_weight=2)
+        np.testing.assert_allclose(weights, [4 / 3, 2 / 3, 4 / 3, 2 / 3])
+        np.testing.assert_allclose(training_weights(dates, recent_weight=1), np.ones(4))
+        np.testing.assert_allclose(training_weights(dates.iloc[1:], recent_weight=2), [1.2, 1.2, 0.6])
+
     def test_threshold_selection_matches_inference_and_keeps_ties_together(self):
         frame = pd.DataFrame({
-            "date": pd.to_datetime(["2026-01-01"] * 4),
-            "intraday_return": [0.04, 0.03, -0.02, -0.01],
+            "date": pd.to_datetime(["2026-01-01"] * 5),
+            "intraday_return": [0.01, 0.01, 0.01, -0.30, -0.01],
         })
-        probabilities = np.array([0.8, 0.6, 0.6, 0.2])
-        threshold, score, up_rate = select_threshold(frame, probabilities)
+        probabilities = np.array([0.8, 0.4, 0.4, 0.4, 0.2])
+        threshold, accuracy, up_rate = select_threshold(frame, probabilities)
         prediction = (probabilities >= threshold).astype(int)
-        self.assertEqual(threshold, 0.6)
-        self.assertEqual(prediction.tolist(), [1, 1, 1, 0])
-        self.assertAlmostEqual(score, evaluate(frame, prediction)["score"])
-        self.assertEqual(up_rate, 0.75)
+        self.assertEqual(threshold, 0.4)
+        self.assertEqual(prediction.tolist(), [1, 1, 1, 1, 0])
+        result = evaluate(frame, prediction)
+        self.assertAlmostEqual(accuracy, result["accuracy"])
+        self.assertLess(result["score"], result["all_down_score"])
+        self.assertEqual(up_rate, 0.8)
+
+    def test_rebound_needs_a_valid_preopen_level_for_the_prediction_day(self):
+        with tempfile.TemporaryDirectory() as folder:
+            history, live = (Path(folder) / name for name in ("history", "live"))
+            for directory in (history, live):
+                (directory / "global").mkdir(parents=True)
+            pd.DataFrame({"date": ["2026-11-13", "2026-11-16", "2026-11-17"],
+                          "^GSPC": [100, 97, 93]}).to_csv(history / "global/global_data.csv", index=False)
+            pd.DataFrame({"date": ["2026-11-17", "2026-11-19"],
+                          "^GSPC": [-1, 90]}).to_csv(live / "global/global_data.csv", index=False)
+            frame = pd.DataFrame({
+                "date": pd.to_datetime(["2026-11-16", "2026-11-17", "2026-11-18"]),
+                "feature_date": pd.to_datetime(["2026-11-13", "2026-11-16", "2026-11-17"]),
+            })
+            market_return = preopen_market_return(frame, history, live)
+            np.testing.assert_allclose(market_return, [-0.03, np.nan, np.nan])
+            self.assertEqual(rebound_predictions(market_return).tolist(), [1, 0, 0])
 
 
 if __name__ == "__main__":

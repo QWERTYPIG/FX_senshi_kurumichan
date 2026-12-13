@@ -13,6 +13,7 @@ import pandas as pd
 
 from common import DATA_DIR, HISTORY_DIR, MODEL_DIR, TEMPLATE, read_template
 from features import FEATURES, FEATURE_VERSION, build_dataset
+from rebound import preopen_market_return, rebound_predictions
 
 
 def prediction_template(template_path: Path, date: str | None, stock_ids: list[str]) -> pd.DataFrame:
@@ -61,8 +62,13 @@ def main() -> None:
     parsed_dates = pd.to_datetime(dates)
     if parsed_dates.min() <= pd.Timestamp(metadata["trained_through"]):
         parser.error(
-            f"Prediction dates must be after trained_through={metadata['trained_through']}; "
-            "use saved test_predictions.csv for historical evaluation"
+            f"Template dates {dates[0]} through {dates[-1]} are not after "
+            f"trained_through={metadata['trained_through']}. Refusing a look-ahead prediction. "
+            "If this is the manager's old Phase 1 fallback template, configure email, passwd, "
+            "and data_access_key in the repo .env, synchronize data, and fetch the open Phase 2 "
+            "session before predicting. For a Phase 1 backtest, train separate artifacts with "
+            "--train-end 2026-05-31 and use those same artifacts for prediction. "
+            "Use saved test_predictions.csv for the current model's historical evaluation."
         )
     if args.max_history_age_days < 1:
         parser.error("--max-history-age-days must be positive")
@@ -73,9 +79,13 @@ def main() -> None:
     age = (frame["date"] - frame["feature_date"]).dt.days
     if frame["feature_date"].isna().any() or (age <= 0).any() or (age > args.max_history_age_days).any():
         raise ValueError("Missing or stale prior-day history; synchronize market data before predicting")
-    model = joblib.load(model_path)
-    frame["up_probability"] = model.predict_proba(frame[FEATURES])[:, 1]
-    frame["prediction"] = (frame["up_probability"] >= float(metadata["threshold"])).astype(int)
+    if metadata.get("decision_strategy") == "market_rebound":
+        market_return = preopen_market_return(frame, args.history_dir, args.data_dir)
+        frame["prediction"] = rebound_predictions(market_return)
+    else:
+        model = joblib.load(model_path)
+        up_probability = model.predict_proba(frame[FEATURES])[:, 1]
+        frame["prediction"] = (up_probability >= float(metadata["threshold"])).astype(int)
     if len(frame) != len(stock_ids) * len(dates) or not np.isin(frame["prediction"], [0, 1]).all():
         raise ValueError("Inference did not produce one binary prediction per stock/date")
     lookup = frame.pivot(index="stock_id", columns="date", values="prediction")

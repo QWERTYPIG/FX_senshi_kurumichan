@@ -49,6 +49,10 @@ Manager 提供以下環境變數（都是絕對路徑）：
 
 目前 Phase 2 場次開放時，模板只含該場次日期；其他時間使用原本的 Phase 1 模板。模板只協助保留格式，模型必須自行避免使用未來資料。`model/all_down/` 已附上可直接執行的範例。若官方更改股票清單，請以最新官方 sample 更新 `model/all_down/all_down.csv` 的 ID 與順序。
 
+## AdaBoost 與盤前反彈規則
+
+`model/ADAboost/` 用 5 折時間序列驗證比較 AdaBoost 與盤前反彈規則。只有當反彈規則的驗證準確率同時勝過 AdaBoost 和全猜跌，才會採用該規則。訓練至 2026-11-19 的版本選用了反彈規則，在最後 20 個交易日的歷史測試中，錯誤率為 **37.0%**，全猜跌則為 **40.8%**。資料需求、執行指令與回測限制見 [AdaBoost 模型說明](model/ADAboost/README.md)。
+
 ## LightGBM baseline
 
 `model/lightgbm_baseline/` 合併 `basic_data/market/` 歷史與 `data/market/` 更新資料，用全部 100 支股票訓練報酬回歸模型，驗證及預測針對目標 50 支；同日重複資料以 `data/` 為準。提供基本價量／技術特徵、5 折 walk-forward 驗證與獨立最終測試、官方報酬計分及 manager 預測介面。

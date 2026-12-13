@@ -25,7 +25,7 @@ class PipelineTests(unittest.TestCase):
                 rows = pd.DataFrame({
                     "date": dates.strftime("%Y-%m-%d"),
                     "etl:adj_open": open_price,
-                    "etl:adj_close": [value + (1 if (index + stock_index) % 2 else -1)
+                    "etl:adj_close": [value + (1 if (index + stock_index) % 3 == 0 else -1)
                                       for index, value in enumerate(open_price)],
                     "etl:adj_high": [value + 2 for value in open_price],
                     "etl:adj_low": [value - 2 for value in open_price],
@@ -40,15 +40,23 @@ class PipelineTests(unittest.TestCase):
                 sys.executable, str(MODEL_DIR / "train.py"),
                 "--data-dir", str(live), "--history-dir", str(history),
                 "--stock-template", str(template), "--artifacts-dir", str(artifacts),
-                "--cv-folds", "2", "--valid-days", "3", "--test-days", "3",
-                "--min-train-days", "10", "--candidate", "1,5,0.5",
+                "--valid-days", "3", "--test-days", "3",
+                "--min-train-days", "10",
             ], capture_output=True, text=True)
             self.assertEqual(train.returncode, 0, train.stdout + train.stderr)
             metadata = json.loads((artifacts / "metadata.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["prediction_stock_ids"], ["3333", "1111"])
             self.assertEqual(metadata["trained_through"], str(dates[-1].date()))
+            self.assertEqual(metadata["cv_folds"], 5)
+            self.assertEqual(metadata["recent_window_days"], 14)
             self.assertTrue(pd.notna(metadata["threshold"]))
             metrics = json.loads((artifacts / "metrics.json").read_text(encoding="utf-8"))
+            trials = metrics["cross_validation"]
+            self.assertEqual([trial["recent_weight"] for trial in trials], [1, 2])
+            self.assertTrue(all(len(trial["folds"]) == 5 for trial in trials))
+            selected = trials[metrics["selected_candidate"]]
+            self.assertEqual(selected["validation_accuracy"], max(t["validation_accuracy"] for t in trials))
+            self.assertEqual(metadata["recent_weight"], selected["recent_weight"])
             self.assertEqual(metrics["test"]["rows"], 6)
 
             output = root / "prediction.csv"
