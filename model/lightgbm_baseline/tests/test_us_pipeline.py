@@ -47,7 +47,7 @@ class USPipelineTests(unittest.TestCase):
                                       "--early-stop-days", "3", "--min-train-days", "10"], capture_output=True, text=True)
             self.assertEqual(trained.returncode, 0, trained.stdout + trained.stderr)
             metadata = json.loads((artifacts / "metadata.json").read_text())
-            self.assertEqual(metadata["features"], FEATURES + US_FEATURES)
+            self.assertEqual(metadata["features"], [name for name in FEATURES + US_FEATURES if name != "stock_id"])
             self.assertEqual(metadata["feature_set"], "us")
             output = root / "prediction.csv"
             next_date = (dates[-1] + pd.offsets.BDay(1)).strftime("%Y-%m-%d")

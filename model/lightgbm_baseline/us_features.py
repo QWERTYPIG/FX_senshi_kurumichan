@@ -5,6 +5,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from features import FEATURES
+from inst_features import INST_FEATURES
+
 ROOT = Path(__file__).resolve().parents[2]
 US_DATA_DIR = Path(os.environ.get("MANAGER_US_DATA_DIR", ROOT / "us_data"))
 US_FEATURE_VERSION = 1
@@ -15,6 +18,12 @@ US_FEATURES = [
     "us_tsm_relative", "us_nvda_relative", "us_age_days",
 ]
 MAX_AGE_DAYS = 7
+
+
+def model_features(feature_set, *, include_stock_id=False):
+    columns = {"baseline": FEATURES, "us": FEATURES + US_FEATURES,
+               "us_inst": FEATURES + US_FEATURES + INST_FEATURES}[feature_set]
+    return [column for column in columns if include_stock_id or column != "stock_id"]
 
 
 def load_us_session_features(directory, symbol):

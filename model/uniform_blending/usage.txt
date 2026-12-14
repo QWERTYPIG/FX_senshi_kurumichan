@@ -1,0 +1,2 @@
+python predict.py
+python -c "print('Uniform blending uses equal votes from the four source models')"

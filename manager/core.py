@@ -17,6 +17,7 @@ import uuid
 import zipfile
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from .blending import BLEND_NAME, BLEND_MEMBERS, DEFAULT_TIE_BREAK_MODEL
 
 ROOT = Path(__file__).resolve().parents[1]
 TAIPEI = ZoneInfo('Asia/Taipei')
@@ -135,6 +136,7 @@ class Manager:
         }
         self.state.setdefault('submissionBatches', {})
         self.state.setdefault('competitionDataHash', self.state['dataHash'])
+        self.state.setdefault('uniformBlending', {'tieBreakModel': DEFAULT_TIE_BREAK_MODEL})
         # Interrupted runs must be retried instead of remaining permanently 'running'.
         for record in self.state['runs']:
             if record['status'] == 'running':
@@ -159,7 +161,9 @@ class Manager:
             self.save()
 
     def discover(self):
-        return {p.parent.name: p for p in sorted((self.root / 'model').glob('*/usage.txt'))
+        paths = sorted((self.root / 'model').glob('*/usage.txt'),
+                       key=lambda p: (p.parent.name == BLEND_NAME, p.parent.name))
+        return {p.parent.name: p for p in paths
                 if not p.parent.is_symlink() and p.parent.name not in {'manager_data', 'data', '.venv'}}
 
     def snapshot(self):
@@ -171,6 +175,7 @@ class Manager:
             result['pending'] = sorted(self.pending)
             result['schedule'] = ['05:10', '22:10']
             result['submissionTime'] = '08:30'
+            result['uniformBlending']['members'] = list(BLEND_MEMBERS)
             batch = self.state['submissionBatches'].get(datetime.now(TAIPEI).date().isoformat())
             if batch is not None:
                 result['submissionOrder'] = batch['order']
@@ -193,17 +198,46 @@ class Manager:
             self.pending.add(key)
         return True
 
-    def configure(self, selected=None, auto=None):
+    def configure(self, selected=None, auto=None, tie_break_model=None):
         with self.lock:
+            if selected is not None and selected not in self.discover():
+                raise ValueError('Unknown model')
+            if auto is not None and not isinstance(auto, bool):
+                raise ValueError('autoSubmit must be boolean')
+            if tie_break_model is not None and tie_break_model not in BLEND_MEMBERS:
+                raise ValueError('平票模型必須是四個投票模型之一')
             if selected is not None:
-                if selected not in self.discover():
-                    raise ValueError('Unknown model')
                 self.state['selected'] = selected
             if auto is not None:
-                if not isinstance(auto, bool):
-                    raise ValueError('autoSubmit must be boolean')
                 self.state['autoSubmit'] = auto
+            changed = (tie_break_model is not None
+                       and tie_break_model != self.state['uniformBlending']['tieBreakModel'])
+            if changed:
+                self.state['uniformBlending']['tieBreakModel'] = tie_break_model
             self.save()
+            if changed and BLEND_NAME in self.discover():
+                self.enqueue('predict', BLEND_NAME)
+
+    def blending_spec(self):
+        with self.lock:
+            members = {}
+            for name in BLEND_MEMBERS:
+                record = next((r for r in reversed(self.state['runs']) if r['model'] == name), None)
+                if not record or record['status'] != 'done':
+                    raise ValueError(f'Uniform blending 需要 {name} 的最新成功預測')
+                if record['dataHash'] != self.state['dataHash']:
+                    raise ValueError(f'Uniform blending 的 {name} 使用舊資料，請先重新訓練與預測')
+                members[name] = {'run': record['id'],
+                                 'path': str(self.store / 'runs' / record['id'] / 'prediction.csv')}
+            return {'tieBreakModel': self.state['uniformBlending']['tieBreakModel'], 'members': members}
+
+    def blending_is_current(self, record):
+        if not record or record['status'] != 'done':
+            return False
+        try:
+            return record.get('blending') == self.blending_spec()
+        except ValueError:
+            return False
 
     def fetch_state(self):
         from state import fetch_state, summarize
@@ -337,9 +371,10 @@ class Manager:
             phase = (self.state.get('competition') or {}).get('phase2') or {}
             latest = next((r for r in reversed(self.state['runs']) if r['model'] == name), {})
             new_session = phase.get('isOpen') and latest.get('dates') != [phase.get('tradingDate')]
-            if changed or new_session or status.get('dataHash') != digest or status.get('error'):
+            blend_changed = name == BLEND_NAME and not self.blending_is_current(latest)
+            if changed or new_session or status.get('dataHash') != digest or status.get('error') or blend_changed:
                 try:
-                    self.run_model(name, train=True)
+                    self.run_model(name, train=name != BLEND_NAME)
                 except Exception as exc:
                     self.event(f'{name} 執行失敗：{exc}')
 
@@ -390,12 +425,22 @@ class Manager:
         try:
             if len(lines) < 2 or not all(line.strip() for line in lines[:2]):
                 raise ValueError('usage.txt 必須有兩行：預測指令、訓練指令')
+            if name == BLEND_NAME and train:
+                for member in BLEND_MEMBERS:
+                    self.run_model(member, train=True)
             output = usage.parent / 'prediction.csv'
             env = os.environ.copy()
             env.update(MANAGER_ROOT=str(self.root), MANAGER_DATA_DIR=str(self.root / 'data'),
                        MANAGER_BASIC_DATA_DIR=str(self.root / 'basic_data'),
                        MANAGER_US_DATA_DIR=str(self.root / 'us_data'),
                        MANAGER_OUTPUT=str(output), MANAGER_TEMPLATE=str(self.template()))
+            if name == BLEND_NAME:
+                spec = self.blending_spec()
+                with self.lock:
+                    record['blending'] = spec
+                manifest = folder / 'blend_inputs.json'
+                atomic_json(manifest, spec)
+                env['MANAGER_BLEND_INPUTS'] = str(manifest)
             env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + env.get('PATH', '')
             if train:
                 self.command(lines[1], usage.parent, env, folder / 'run.log')
@@ -497,6 +542,9 @@ class Manager:
             if batch_date is not None and (not latest or latest['status'] == 'running'):
                 raise PredictionNotReady(f'{name} 尚未完成預測，' + self.queue_submission_prediction(name))
             raise ValueError(f'{name} 沒有成功的最新預測' + (f'，{error}' if error else '') + recovery)
+        if name == BLEND_NAME and not self.blending_is_current(latest):
+            recovery = self.queue_submission_prediction(name)
+            raise PredictionNotReady('Uniform blending 的來源預測或平票設定已更新，' + recovery)
         if latest['dataHash'] != data_hash:
             if trading_date is not None and (not dry_run or repair_prediction):
                 raise PredictionNotReady('模型預測使用舊資料，' + self.queue_submission_prediction(name))
@@ -689,6 +737,13 @@ class Manager:
                         self.busy = None
                     self.pending.discard(key)
                 tasks.task_done()
+                if action in {'train', 'predict'} and BLEND_NAME in self.discover():
+                    if name in BLEND_MEMBERS:
+                        self.enqueue('predict', BLEND_NAME)
+                    elif name == BLEND_NAME:
+                        latest = next((r for r in reversed(self.state['runs']) if r['model'] == BLEND_NAME), None)
+                        if latest and latest['status'] == 'done' and not self.blending_is_current(latest):
+                            self.enqueue('predict', BLEND_NAME)
 
     def scheduler(self):
         next_state = time.monotonic() + self.state_interval

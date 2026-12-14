@@ -144,3 +144,10 @@ code { color: #aa386c; }
   .portrait-frame { width: 145px; }
 }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+
+.blend-settings { margin-bottom: 18px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.blend-settings p { overflow-wrap: anywhere; font-size: 14px; }
+.blend-settings label { display: block; margin-bottom: 8px; font-size: 14px; }
+.blend-select { position: relative; max-width: 100%; }
+.blend-select::after { content: ''; pointer-events: none; position: absolute; top: 15px; right: 15px; width: 7px; height: 7px; border-right: 2px solid var(--accent); border-bottom: 2px solid var(--accent); transform: rotate(45deg); }
+.blend-select select { appearance: none; width: 100%; padding: 10px 38px 10px 13px; font: inherit; font-size: 14px; color: #743c58; background: #fffafd; border: 1px solid var(--border); border-radius: 10px; cursor: pointer; }
