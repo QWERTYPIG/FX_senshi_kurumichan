@@ -8,10 +8,11 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from features import (DATA_DIR, HISTORY_DIR, FEATURES, FEATURE_VERSION, MODEL_DIR, ROOT,
+from features import (DATA_DIR, HISTORY_DIR, FEATURE_VERSION, MODEL_DIR, ROOT,
                       build_dataset, discover_stock_ids, read_template)
 from validation import select_iterations, walk_forward_splits
-from us_features import US_DATA_DIR, US_FEATURES, US_FEATURE_VERSION, add_us_features, us_coverage
+from us_features import US_DATA_DIR, US_FEATURE_VERSION, add_us_features, model_features, us_coverage
+from inst_features import INST_FEATURE_VERSION, add_inst_features, inst_coverage
 from diagnostics import summarize_predictions
 from calibration import THRESHOLDS, choose_threshold, calibration_history
 
@@ -93,13 +94,22 @@ def prediction_rows(frame, predicted_returns, fold=None, threshold=0):
     return result
 
 
+def recency_weights(dates, half_life):
+    if half_life is None:
+        return None
+    day_index, trading_dates = pd.factorize(dates, sort=True)
+    age = len(trading_dates) - 1 - day_index
+    weights = np.maximum(np.exp2(-age / half_life), np.finfo(np.float32).tiny)
+    return weights / weights.mean()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--history-dir", type=Path, default=HISTORY_DIR)
     parser.add_argument("--stock-template", type=Path, default=ROOT / "model/all_down/all_down.csv")
     parser.add_argument("--artifacts-dir", type=Path, default=MODEL_DIR / "artifacts")
-    parser.add_argument("--feature-set", choices=("baseline", "us"), default="baseline")
+    parser.add_argument("--feature-set", choices=("baseline", "us", "us_inst"), default="baseline")
     parser.add_argument("--us-data-dir", type=Path, default=US_DATA_DIR)
     parser.add_argument("--match-us-coverage", action="store_true", help="Use identical US-covered rows for the baseline comparison")
     parameter_source = parser.add_mutually_exclusive_group()
@@ -114,9 +124,16 @@ def main():
     parser.add_argument("--min-train-days", type=int, default=252, help="Minimum inner training dates in the first fold")
     parser.add_argument("--threshold-calibration", choices=("chronological", "none"), default="chronological",
                         help="Choose thresholds using earlier out-of-fold predictions only (default)")
+    parser.add_argument("--recency-half-life", type=int, metavar="TRADING_DAYS",
+                        help="Halve training sample weight after this many trading days (default: equal weights)")
     args = parser.parse_args()
+    if args.recency_half_life is not None and args.recency_half_life < 1:
+        parser.error("--recency-half-life must be positive")
+    weighting = {"method": "exponential_decay" if args.recency_half_life else "uniform",
+                 "half_life_trading_days": args.recency_half_life}
     warmup_folds = 2 if args.threshold_calibration == "chronological" else 0
-    features = FEATURES + US_FEATURES if args.feature_set == "us" else FEATURES
+    features = model_features(args.feature_set)
+    uses_us = args.feature_set in ("us", "us_inst")
     params_path = args.params
     saved = args.artifacts_dir / "best_params.json"
     if params_path is None and not args.baseline and saved.is_file():
@@ -136,9 +153,12 @@ def main():
     frame = frame[frame["feature_date"].notna() & frame["intraday_return"].notna()].copy()
     if args.train_end:
         frame = frame[frame["date"] <= pd.Timestamp(args.train_end)]
-    if args.feature_set == "us" or args.match_us_coverage:
+    if uses_us or args.match_us_coverage:
         frame = add_us_features(frame, args.us_data_dir)
         frame = frame.loc[us_coverage(frame)].copy()
+    if args.feature_set == "us_inst":
+        frame = add_inst_features(frame, args.data_dir, stock_ids, args.history_dir)
+        frame = frame.loc[inst_coverage(frame)].copy()
     dates = sorted(frame["date"].unique())
     try:
         splits, test_start = walk_forward_splits(
@@ -169,14 +189,16 @@ def main():
         tuning = lgb.LGBMRegressor(**params)
         tuning.fit(
             inner_train[features], inner_train["intraday_return"],
+            sample_weight=recency_weights(inner_train["date"], args.recency_half_life),
             eval_set=[(early_stop[features], early_stop["intraday_return"])],
-            eval_metric="l2", categorical_feature=["stock_id"],
+            eval_metric="l2",
             callbacks=[lgb.early_stopping(30, verbose=False)],
         )
         best = max(1, int(tuning.best_iteration_))
         # The outer fold is not used for early stopping. Refit on all earlier rows.
         fold_model = lgb.LGBMRegressor(**{**params, "n_estimators": best})
-        fold_model.fit(fold_train[features], fold_train["intraday_return"], categorical_feature=["stock_id"])
+        fold_model.fit(fold_train[features], fold_train["intraday_return"],
+                       sample_weight=recency_weights(fold_train["date"], args.recency_half_life))
         predicted = fold_model.predict(valid[features])
         fold_number = split["fold"] - warmup_folds
         if fold_number <= 0:
@@ -226,6 +248,7 @@ def main():
         "train_end": str(train["date"].max().date()),
         "best_iteration": selected_iterations,
         "feature_set": args.feature_set, "feature_count": len(features),
+        "training_weights": weighting,
         "cross_validation": {
             "method": "expanding_window", "folds": folds, "fold_summary": fold_summary,
             "valid_days": args.valid_days, "early_stop_days": args.early_stop_days,
@@ -255,19 +278,21 @@ def main():
         return
     # Only evaluate test after the parameters have been fixed.
     model = lgb.LGBMRegressor(**params)
-    model.fit(train[features], train["intraday_return"], categorical_feature=["stock_id"])
+    model.fit(train[features], train["intraday_return"],
+              sample_weight=recency_weights(train["date"], args.recency_half_life))
     metrics["test"] = evaluate(test, model.predict(test[features]), final_threshold)
     metrics["test_uncalibrated"] = evaluate(test, model.predict(test[features]))
     # Freeze iteration count, then refit on ALL allowed dates for future inference.
     # The saved model's full-history outputs must not be used to report test scores.
     final = lgb.LGBMRegressor(**params)
     final.fit(frame[features], frame["intraday_return"],
-              categorical_feature=["stock_id"])
+              sample_weight=recency_weights(frame["date"], args.recency_half_life))
     args.artifacts_dir.mkdir(parents=True, exist_ok=True)
     final.booster_.save_model(str(args.artifacts_dir / "model.txt"))
     metadata = {
         "feature_version": FEATURE_VERSION, "features": features, "stock_ids": stock_ids,
-        "feature_set": args.feature_set, "us_feature_version": US_FEATURE_VERSION if args.feature_set == "us" else None,
+        "feature_set": args.feature_set, "us_feature_version": US_FEATURE_VERSION if uses_us else None,
+        "inst_feature_version": INST_FEATURE_VERSION if args.feature_set == "us_inst" else None,
         "prediction_stock_ids": prediction_stock_ids,
         "training_rows": len(frame), "training_dates": len(dates),
         "training_start": str(frame["date"].min().date()),
@@ -276,9 +301,10 @@ def main():
                          "data_dir": str(args.data_dir.resolve()),
                          "overlap_policy": "live row replaces historical row"},
         "threshold": final_threshold, "params": params,
+        "training_weights": weighting,
         "threshold_calibration": metrics["threshold_calibration"],
-        "us_data_dir": str(args.us_data_dir.resolve()) if args.feature_set == "us" else None,
-        "us_availability_assumption": "08:10 Asia/Taipei after NY session close; forecast 08:25" if args.feature_set == "us" else None,
+        "us_data_dir": str(args.us_data_dir.resolve()) if uses_us else None,
+        "us_availability_assumption": "08:10 Asia/Taipei after NY session close; forecast 08:25" if uses_us else None,
         "validation_method": "expanding_window", "cv_folds": args.cv_folds,
         "parameter_source": metrics["parameter_source"],
         "parameter_selection": parameter_config.get("selection"),

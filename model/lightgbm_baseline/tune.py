@@ -11,8 +11,9 @@ import uuid
 
 import pandas as pd
 
-from features import DATA_DIR, HISTORY_DIR, FEATURES, FEATURE_VERSION, MODEL_DIR, ROOT
+from features import DATA_DIR, HISTORY_DIR, FEATURE_VERSION, MODEL_DIR, ROOT
 from train import BASE_PARAMS, validate_overrides
+from us_features import SYMBOLS, US_DATA_DIR, US_FEATURE_VERSION, model_features
 
 
 def rank_trials(trials):
@@ -25,7 +26,13 @@ def rank_trials(trials):
 def input_digest(args):
     paths = [args.grid, args.stock_template, MODEL_DIR / "features.py",
              MODEL_DIR / "train.py", MODEL_DIR / "validation.py", MODEL_DIR / "tune.py",
+             MODEL_DIR / "calibration.py", MODEL_DIR / "diagnostics.py",
              *args.data_dir.glob("market/*.csv"), *args.history_dir.glob("market/*.csv")]
+    if args.feature_set in ("us", "us_inst"):
+        paths.append(MODEL_DIR / "us_features.py")
+    if args.feature_set == "us_inst":
+        paths.append(MODEL_DIR / "inst_features.py")
+        paths.extend(args.us_data_dir / "prices" / f"{symbol}.csv" for symbol in SYMBOLS)
     digest = hashlib.sha256()
     for path in sorted(paths):
         digest.update(str(path.resolve()).encode())
@@ -40,6 +47,9 @@ def main():
     parser.add_argument("--history-dir", type=Path, default=HISTORY_DIR)
     parser.add_argument("--stock-template", type=Path, default=ROOT / "model/all_down/all_down.csv")
     parser.add_argument("--artifacts-dir", type=Path, default=MODEL_DIR / "artifacts")
+    parser.add_argument("--feature-set", choices=("baseline", "us", "us_inst"), default="baseline")
+    parser.add_argument("--us-data-dir", type=Path, default=US_DATA_DIR)
+    parser.add_argument("--threshold-calibration", choices=("chronological", "none"), default="chronological")
     parser.add_argument("--train-end")
     parser.add_argument("--cv-folds", type=int, default=5)
     parser.add_argument("--valid-days", type=int, default=20)
@@ -63,7 +73,10 @@ def main():
     folder.mkdir(parents=True)
     before = input_digest(args)
     configuration = {
-        "input_sha256": before, "features": FEATURES, "feature_version": FEATURE_VERSION,
+        "input_sha256": before,
+        "features": model_features(args.feature_set),
+        "feature_version": FEATURE_VERSION,
+        "us_feature_version": US_FEATURE_VERSION if args.feature_set in ("us", "us_inst") else None,
         "grid": grid, "arguments": {key: str(value) if isinstance(value, Path) else value
                                     for key, value in vars(args).items()},
         "ranking": "CV fold mean score descending, fold score std ascending, pooled MSE ascending, trial order",
@@ -75,6 +88,8 @@ def main():
         "--stock-template", str(args.stock_template.resolve()), "--cv-folds", str(args.cv_folds),
         "--valid-days", str(args.valid_days), "--test-days", str(args.test_days),
         "--early-stop-days", str(args.early_stop_days), "--min-train-days", str(args.min_train_days),
+        "--feature-set", args.feature_set, "--us-data-dir", str(args.us_data_dir.resolve()),
+        "--threshold-calibration", args.threshold_calibration,
     ]
     if args.train_end:
         common += ["--train-end", args.train_end]

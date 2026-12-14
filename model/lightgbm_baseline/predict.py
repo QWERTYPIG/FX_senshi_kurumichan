@@ -7,8 +7,9 @@ from pathlib import Path
 import lightgbm as lgb
 import pandas as pd
 
-from features import DATA_DIR, HISTORY_DIR, FEATURES, FEATURE_VERSION, MODEL_DIR, TEMPLATE, build_dataset, read_template
-from us_features import US_DATA_DIR, US_FEATURES, US_FEATURE_VERSION, add_us_features, us_coverage
+from features import DATA_DIR, HISTORY_DIR, FEATURE_VERSION, MODEL_DIR, TEMPLATE, build_dataset, read_template
+from us_features import US_DATA_DIR, US_FEATURE_VERSION, add_us_features, model_features, us_coverage
+from inst_features import INST_FEATURE_VERSION, add_inst_features, inst_coverage
 from diagnostics import prediction_warnings, summarize_predictions
 
 
@@ -45,13 +46,16 @@ def main():
         raise ValueError("No trained model. Run train.py or manager's retrain action first.")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     feature_set = metadata.get("feature_set", "baseline")
-    if feature_set not in ("baseline", "us"):
+    if feature_set not in ("baseline", "us", "us_inst"):
         raise ValueError("Unknown feature set; retrain the model")
-    features = FEATURES + US_FEATURES if feature_set == "us" else FEATURES
-    if metadata["features"] != features or metadata["feature_version"] != FEATURE_VERSION:
+    features = metadata["features"]
+    if (features not in (model_features(feature_set), model_features(feature_set, include_stock_id=True))
+            or metadata["feature_version"] != FEATURE_VERSION):
         raise ValueError("Feature implementation changed; retrain the model")
-    if feature_set == "us" and metadata.get("us_feature_version") != US_FEATURE_VERSION:
+    if feature_set in ("us", "us_inst") and metadata.get("us_feature_version") != US_FEATURE_VERSION:
         raise ValueError("US feature implementation changed; retrain the model")
+    if feature_set == "us_inst" and metadata.get("inst_feature_version") != INST_FEATURE_VERSION:
+        raise ValueError("Institutional feature implementation changed; retrain the model")
     try:
         template = prediction_template(args.template, args.date, metadata["prediction_stock_ids"])
     except ValueError as error:
@@ -72,11 +76,18 @@ def main():
     age = (frame["date"] - frame["feature_date"]).dt.days
     if frame["feature_date"].isna().any() or (age > args.max_history_age_days).any():
         raise ValueError("Missing or stale price history; synchronize data before predicting")
-    if feature_set == "us":
+    if feature_set in ("us", "us_inst"):
         frame = add_us_features(frame, args.us_data_dir, forecast_mode=metadata.get("forecast_mode", "normal"))
         if not us_coverage(frame).all():
             raise ValueError("US history is missing, stale or lacks rolling warm-up; run script/update_us.py")
+    if feature_set == "us_inst":
+        # Market-wide flows need the whole training universe, not only the target stocks.
+        frame = add_inst_features(frame, args.data_dir, metadata["stock_ids"], args.history_dir)
+        if not inst_coverage(frame).all():
+            raise ValueError("Institutional flow data is missing for the latest source date; synchronize data")
     model = lgb.Booster(model_file=str(args.artifacts_dir / "model.txt"))
+    if model.feature_name() != features:
+        raise ValueError("Model and metadata feature lists differ; restore matching artifacts or retrain")
     frame["predicted_return"] = model.predict(frame[features])
     summary = summarize_predictions(frame, frame["predicted_return"].to_numpy(), metadata["threshold"])
     frame["prediction"] = (frame["predicted_return"] > metadata["threshold"]).astype(int)

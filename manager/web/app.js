@@ -58,7 +58,11 @@ function render(s) {
       if (entry.model === name && entry.officialScore != null) officialDays.set(entry.tradingDate, {score:entry.officialScore});
     }
     const officialScores = [...officialDays.values()];
-    return `<article class="model ${s.selected === name ? 'selected' : ''}"><h3>${esc(name)} ${s.selected === name ? '✓' : ''}</h3><small>${esc(status.status || '尚未執行')}</small>${status.error ? `<p class="error">${esc(status.error)}</p>` : ''}<div class="metrics"><div class="metric"><small>官方日均分數 · ${officialScores.length} 日</small><strong>${fmt(mean(officialScores))}</strong></div><div class="metric"><small>即時日均分數 · ${live.length} 日</small><strong>${fmt(mean(live))}</strong></div><div class="metric"><small>最新預測歷史回算</small><strong>${fmt(mean((last?.scores || []).filter(x => !x.prospective)))}</strong></div></div><div class="actions"><button data-action="train" data-model="${esc(name)}" ${s.busy ? 'disabled' : ''}>重新訓練＋預測</button><button class="secondary" data-action="predict" data-model="${esc(name)}" ${s.busy ? 'disabled' : ''}>產生預測</button><button class="secondary" data-select="${esc(name)}">${s.selected === name ? '已選為提交模型' : '選為提交模型'}</button></div></article>`;
+    const blending = s.uniformBlending || {members: []};
+    const blendControls = name === 'uniform_blending'
+      ? `<div class="blend-settings"><p>四模型各一票：${blending.members.map(esc).join('、')}</p><label for="blend-tie-break">2 比 2 平票時採用</label><div class="blend-select"><select id="blend-tie-break">${blending.members.map(member => `<option value="${esc(member)}" ${member === blending.tieBreakModel ? 'selected' : ''}>${esc(member)}</option>`).join('')}</select></div></div>`
+      : '';
+    return `<article class="model ${s.selected === name ? 'selected' : ''}"><h3>${esc(name)} ${s.selected === name ? '✓' : ''}</h3><small>${esc(status.status || '尚未執行')}</small>${status.error ? `<p class="error">${esc(status.error)}</p>` : ''}<div class="metrics"><div class="metric"><small>官方日均分數 · ${officialScores.length} 日</small><strong>${fmt(mean(officialScores))}</strong></div><div class="metric"><small>即時日均分數 · ${live.length} 日</small><strong>${fmt(mean(live))}</strong></div><div class="metric"><small>最新預測歷史回算</small><strong>${fmt(mean((last?.scores || []).filter(x => !x.prospective)))}</strong></div></div>${blendControls}<div class="actions"><button data-action="train" data-model="${esc(name)}" ${s.busy ? 'disabled' : ''}>重新訓練＋預測</button><button class="secondary" data-action="predict" data-model="${esc(name)}" ${s.busy ? 'disabled' : ''}>產生預測</button><button class="secondary" data-select="${esc(name)}">${s.selected === name ? '已選為提交模型' : '選為提交模型'}</button></div></article>`;
   }).join('') : '<div class="empty">尚未找到模型。請在 repo 的 <code>model/&lt;model_name&gt;/usage.txt</code> 填入兩行指令：第一行預測，第二行訓練。</div>';
   $('#runs').innerHTML = [...s.runs].reverse().slice(0, 100).map(r => `<tr><td>${esc(r.model)}<small>${esc(date(r.createdAt))}</small></td><td>${esc(r.status)}${r.error ? `<small class="error">${esc(r.error)}</small>` : ''}</td><td>${fmt(mean(r.scores.filter(x => x.prospective)))}</td><td>${fmt(mean(r.scores.filter(x => !x.prospective)))}</td><td>${r.scores.length} / ${r.dates?.length ?? '—'}</td><td><a href="/api/runs/${encodeURIComponent(r.id)}/log" target="_blank" rel="noopener">Log</a>${r.status === 'done' ? `<a href="/api/runs/${encodeURIComponent(r.id)}/csv" target="_blank" rel="noopener">CSV</a>` : ''}</td></tr>`).join('') || '<tr><td colspan="6">尚無預測紀錄</td></tr>';
   $('#official-submissions').innerHTML = [...s.submissions].reverse().map(entry => {
@@ -79,6 +83,9 @@ document.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.action) action(b.dataset.action, b.dataset.model ? {model:b.dataset.model} : {});
   if (b.dataset.select) action('config', {selected:b.dataset.select});
+});
+document.addEventListener('change', e => {
+  if (e.target.id === 'blend-tie-break') action('config', {tieBreakModel:e.target.value});
 });
 $('#auto').addEventListener('change', e => action('config', {autoSubmit:e.target.checked}));
 refresh(); setInterval(refresh, 5000);

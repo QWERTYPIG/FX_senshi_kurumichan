@@ -69,7 +69,8 @@ def handler_for(manager):
                         return self.reply(502, {'error': f'檢查提交失敗：{exc}'})
                     return self.reply(200, result)
                 if self.path == '/api/config':
-                    manager.configure(body.get('selected'), body.get('autoSubmit'))
+                    manager.configure(body.get('selected'), body.get('autoSubmit'),
+                                      body.get('tieBreakModel'))
                     return self.reply(200, {'ok': True})
                 action = self.path.removeprefix('/api/')
                 if self.path.startswith('/api/') and action in {'refresh', 'state', 'train', 'predict', 'submit'}:

@@ -1,2 +1,2 @@
-python predict.py --artifacts-dir artifacts/us
-python train.py --feature-set us --params artifacts/best_params.json --artifacts-dir artifacts/us --threshold-calibration chronological
+python predict.py --artifacts-dir artifacts/us_inst
+python train.py --feature-set us_inst --params artifacts/best_params.json --artifacts-dir artifacts/us_inst --threshold-calibration chronological

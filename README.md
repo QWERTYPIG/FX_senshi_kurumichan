@@ -81,6 +81,14 @@ Manager 每次重訓使用最新有效行情標籤，驗證區間從 2026-09-01 
 聯合搜尋九個 L2 強度及 0、63、126、252 個交易日的時間衰減半衰期後重新擬合。
 訓練合併 `basic_data/` 原始歷史與 `data/` 近期資料。特徵、資料需求、日期限制與參數詳見 [模型說明](model/logistic_regression/README.md)。
 
+## Uniform blending
+
+`model/uniform_blending/` 使用 `ADAboost`、`gru_sequence`、`lightgbm_baseline`、`logistic_regression` 四個模型的 binary 預測，各一票。3 票以上輸出 1，1 票以下輸出 0；2 比 2 平票時，使用網頁模型卡片「平票時採用」下拉選單指定模型的預測。預設採用 `lightgbm_baseline`，設定會保存。
+
+同步時會先重訓並產生四個來源模型的預測，再計算 blending。按 blending 的「重新訓練＋預測」會重訓四個來源；「產生預測」使用四個來源最新成功且資料版本相符的封存 CSV。來源缺少、執行失敗、資料版本不符，或股票順序／日期不符時，blending 會顯示錯誤。
+
+更改平票選項或手動更新來源模型後會自動排入重新投票。每次封存都記錄來源 run ID 與平票設定。可把 `uniform_blending` 選為最終提交模型，沿用批次最後上傳及官方分數追蹤。完整介面見 [模型說明](model/uniform_blending/README.md)。
+
 ## 美國日線資料（FinMind）
 
 透過 [FinMind 美股技術面 API](https://finmind.github.io/tutor/UnitedStatesMarket/Technical/) 的 `USStockPrice` 下載 **2022-01-01 至執行當日**的可用日線，存於 repo 根目錄的 `us_data/`。結束日期以紐約日期計算，實際最新交易日取決於 API 已公布的資料。使用既有 `requests` 與 `python-dotenv`，可在 `.env` 設定 `FINMIND_TOKEN=你的token` 以帶入 Bearer token。未設定時會嘗試公開額度，權限與配額以 API 回應為準。

@@ -15,11 +15,25 @@
 
 ## 參數搜尋
 
-保留目前 14 個特徵，透過相同 walk-forward 切分選擇參數，然後訓練選出的模型：
+使用目前 13 個台股特徵，透過相同 walk-forward 切分選擇參數，然後訓練選出的模型：
 
 ```sh
 .venv/bin/python model/lightgbm_baseline/tune.py
 ```
+
+要用現有的 35 欄台股＋美股特徵調參，可將結果存到獨立目錄：
+
+```sh
+.venv/bin/python model/lightgbm_baseline/tune.py \
+  --feature-set us --threshold-calibration chronological \
+  --grid model/lightgbm_baseline/parameter_grid_us.json \
+  --artifacts-dir model/lightgbm_baseline/artifacts/us_tuning
+```
+
+這份網格包含原先 36 欄模型的參數，以及較淺的樹、較大的葉節點樣本下限、
+較強的 L2 正則化、特徵抽樣和樣本抽樣。搜尋另外納入 LightGBM 起始設定作為比較。
+排名見 `artifacts/us_tuning/search/<run_id>/search_results.csv`，
+所選參數與候選模型會寫到 `artifacts/us_tuning/`。
 
 預設 `parameter_grid.json` 有 12 組候選，包含原本的參數：
 
@@ -101,9 +115,10 @@
 
 ## 特徵與時間邊界
 
-`features.py` 負責資料轉換，`FEATURES` 定義固定特徵順序：
+`features.py` 負責資料轉換。新模型的訓練輸入排除 `stock_id`，股票代碼仍用於
+個股特徵計算、選出目標股票和輸出預測。其他台股特徵包括：
 
-- 股票 ID（categorical）與預測日星期幾。
+- 預測日星期幾。
 - 前一筆交易日的盤中報酬、收盤報酬、振幅、跳空幅度。
 - 前一筆成交量相對當時 5 日均量的比值。
 - 截至前一筆交易日的 5 日平均報酬、標準差與 10 日平均報酬。
@@ -163,11 +178,36 @@
 ```
 
 `--us-data-dir` 預設採用 `MANAGER_US_DATA_DIR`，未設定時使用 repo 的 `us_data/`。
-預測會依模型 metadata 選用 baseline 或 US 特徵。普通 `train.py` 預設仍使用原本
-14 個特徵。`usage.txt` 已切換為美股試跑模式：manager 訓練時使用 `--feature-set us`，
-沿用 `artifacts/best_params.json`，模型寫入 `artifacts/us/`，預測也讀取同一目錄。
+預測會依模型 metadata 選用 baseline、US 或 US＋三大法人特徵。普通 `train.py` 預設使用
+13 個特徵。`usage.txt` 目前使用 `--feature-set us_inst`（見下一節），
+沿用 `artifacts/best_params.json`，模型寫入 `artifacts/us_inst/`，預測也讀取同一目錄；
+原本的美股模型保留在 `artifacts/us/`。
 原本 `artifacts/model.txt` 與相關單模型結果保留。需要回到原版時，將 usage.txt
 前兩行改回 `python predict.py`、`python train.py`。
+
+## 三大法人特徵（`--feature-set us_inst`）
+
+`inst_features.py` 在 US 特徵之外再加 12 欄，共 47 欄：
+
+- 個股：外資、投信買賣超股數除以成交股數（1 日、5 日），自營商（自行買賣＋避險）5 日，
+  三者合計 20 日；外資持股比率 1 日與 5 日變化。
+- 全市場：所有股票以成交金額加權的外資 1 日與 5 日、投信 1 日、三大法人合計 5 日買賣超比率。
+
+這些欄位以 `(stock_id, feature_date)` 合併，只使用預測日之前最後一個有效交易日的資料。
+全市場欄位需要整個股票池，所以預測時用 metadata 的 `stock_ids`（100 支），不只用 50 支目標股。
+最新來源日若缺法人資料，`predict.py` 會拒絕預測。
+
+```sh
+cd model/lightgbm_baseline
+python train.py --feature-set us_inst --params artifacts/best_params.json --artifacts-dir artifacts/us_inst --threshold-calibration chronological
+python predict.py --artifacts-dir artifacts/us_inst
+```
+
+2026-12-13 起 `usage.txt` 改用 `us_inst`（`artifacts/us_inst/`）；要回到 US 模型，把兩行的 `us_inst` 改回 `us`。
+
+驗證紀錄見 `experiments/new_features/`。在 2023-05～2026-11 的 42 折 CV 中，分數為 0.000622，
+`us` 為 0.000456，但差距不顯著，而且只在 2025-06 之前較好。使用 `train.py` 預設的近期 5 折 CV 時，
+`us_inst` 的分數是 0.000828，`us` 是 0.002333。
 
 ## 驗證設計
 
@@ -230,6 +270,11 @@ score = mean((2 * prediction - 1) * intraday_return)
 平均分散在 2020 年至今；可增加 `--cv-folds` 或 `--valid-days` 檢查更長時期。
 `--train-end YYYY-MM-DD` 仍可限制全部資料的截止日。
 
+可用 `--recency-half-life 252` 試驗近期樣本加權。每次擬合都以該次訓練資料的
+最後一個交易日為基準，每往前 252 個交易日，相對權重減半。同一日的股票權重
+相同，權重平均正規化為 1。內層 early stopping、門檻校準與外層評分仍使用等權重。
+省略這個參數時，訓練樣本也使用等權重。
+
 ## 預測與 manager
 
 訓練預設啟用時間順序門檻校準（`--threshold-calibration chronological`），
@@ -287,9 +332,8 @@ manager 歷史執行仍可從封存的 Log 查看摘要。
 `usage.txt` 執行「重新訓練＋預測」。第一次使用需先訓練；資料同步只會預測，
 不會自動重訓。
 
-預測只載入模板所需的 50 支股票行情，但 categorical 使用保存的完整訓練股票類別，
-維持 100 支訓練與 50 支推論的編碼一致。這次資料合併與股票清單的格式有更新，
-舊模型需先重新訓練一次。
+預測載入模板所需的 50 支股票行情，依 metadata 保存的特徵順序推論。
+舊模型若含 `stock_id`，仍可用保存的完整訓練股票類別做推論。
 
 所有預測日期都必須晚於模型的 `trained_through`；歷史評估應查看
 `test_predictions.csv`，或另訓練截止日更早的模型。最新歷史價格距預測日超過
